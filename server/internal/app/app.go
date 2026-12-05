@@ -33,6 +33,7 @@ import (
 	"github.com/krillinai/Clawee/server/internal/config"
 	"github.com/krillinai/Clawee/server/internal/dataaccess"
 	"github.com/krillinai/Clawee/server/internal/dingtalk"
+	"github.com/krillinai/Clawee/server/internal/dshauth"
 	"github.com/krillinai/Clawee/server/internal/feedback"
 	"github.com/krillinai/Clawee/server/internal/feedbackmcp"
 	"github.com/krillinai/Clawee/server/internal/knowledge"
@@ -447,6 +448,10 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		}
 	}
 
+	var dshAuthStore dshauth.Store
+	if pool != nil {
+		dshAuthStore = dshauth.NewPostgresStore(pool)
+	}
 	application := &App{
 		Config: cfg,
 		Logger: log,
@@ -459,6 +464,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 			ModelGatewayBaseURL:        strings.TrimRight(cfg.MCP.PublicBaseURL, "/"),
 			AgentProvisioningService:   agentProvisioner,
 			AccountService:             accountSvc,
+			DSHAuthStore:               dshAuthStore,
 			AccountGovernanceService:   accountGovernanceSvc,
 			RBACService:                rbacSvc,
 			DataAccessService:          dataAccessSvc,

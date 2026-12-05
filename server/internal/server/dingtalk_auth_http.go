@@ -148,9 +148,13 @@ func handleDingTalkStart(opts Options, cookies authCookieConfig, intent string) 
 			dingtalkJSONError(c, http.StatusInternalServerError, "internal_error", "登录失败，请稍后重试")
 			return
 		}
+		redirectTo := normalizeOAuthRedirect(c.Query("redirect"))
+		if intent == intentLogin && c.Query("redirect") == dshResumePath && dshAuthEnabled(opts) && dshFlowCookie(c.Request, cookies.Secure) != "" {
+			redirectTo = dshResumePath
+		}
 		if err := opts.AccountService.SaveOAuthLoginState(c.Request.Context(), accounts.OAuthLoginState{
 			StateHash: hashOAuthState(state), ProviderType: dingtalkProviderType, ProviderKey: config.ProviderKey,
-			Intent: intent, RedirectTo: normalizeOAuthRedirect(c.Query("redirect")), BindUserID: bindUserID,
+			Intent: intent, RedirectTo: redirectTo, BindUserID: bindUserID,
 			CreatedAt: now, ExpiresAt: now.Add(config.StateTTL),
 		}); err != nil {
 			dingtalkJSONError(c, http.StatusInternalServerError, "internal_error", "登录失败，请稍后重试")
@@ -514,14 +518,17 @@ func clearDingTalkStateCookie(c *gin.Context, secure bool) {
 	http.SetCookie(c.Writer, &http.Cookie{Name: dingtalkStateCookie, Value: "", Path: dingtalkCookiePath, MaxAge: -1, HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
 }
 
-func redirectDingTalkError(c *gin.Context, code string) {
+func redirectDingTalkError(c *gin.Context, code string, forDSH bool) {
 	query := url.Values{"oauth_provider": {"dingtalk"}, "oauth_error": {code}}
+	if forDSH {
+		query.Set("dsh", "1")
+	}
 	c.Redirect(http.StatusFound, "/login?"+query.Encode())
 }
 
 func rejectDingTalkLogin(c *gin.Context, opts Options, code, providerSubject string) {
 	logDingTalkEvent(c, opts, "dingtalk_login_rejected", "", providerSubject, zap.String("error_code", code))
-	redirectDingTalkError(c, code)
+	redirectDingTalkError(c, code, dshAuthEnabled(opts) && dshFlowCookie(c.Request, opts.SessionCookieSecure) != "")
 }
 
 func rejectTrustedDingTalkLogin(c *gin.Context, opts Options, state accounts.OAuthLoginState, rawState, code, providerSubject string) {
@@ -536,7 +543,7 @@ func rejectTrustedDingTalkLogin(c *gin.Context, opts Options, state accounts.OAu
 
 func redirectTrustedClawee(c *gin.Context, redirectURI string, query url.Values) {
 	if !validClaweeLoopbackURI(redirectURI) {
-		redirectDingTalkError(c, "oauth_state_invalid")
+		redirectDingTalkError(c, "oauth_state_invalid", false)
 		return
 	}
 	parsed, _ := url.Parse(redirectURI)

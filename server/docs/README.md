@@ -17,6 +17,7 @@
 ## 接入文档
 
 - [Clawee Agent 接入](integration/clawee-agent.md)
+- [DeepSeek Harness 模型授权](integration/dsh.md)
 - [上游 MCP Server 接入](integration/upstream-mcp.md)
 - [HTTP API 概览](reference/http-api.md)
 

@@ -14,6 +14,8 @@ import { APIError } from "@/lib/api";
 import { accountIdentifierInput, authMethods, login } from "@/lib/auth-api";
 import { cleanInputIdentifier } from "@/lib/text";
 
+const dshResumePath = "/api/v1/auth/dsh/resume";
+
 const oauthErrors: Record<string, string> = {
   dingtalk_disabled: "钉钉登录暂未启用",
   oauth_provider_denied: "已取消钉钉授权",
@@ -36,6 +38,7 @@ export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
+  const dshLogin = isDSHLogin(location.search);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -59,7 +62,11 @@ export function LoginPage() {
     try {
       const response = await login({ ...accountIdentifierInput(cleanInputIdentifier(email)), password });
       queryClient.removeQueries({ queryKey: ["auth"] });
-      navigate(loginDestination(location.state, response.redirectTo), { replace: true });
+      if (dshLogin) {
+        window.location.replace(dshResumePath);
+      } else {
+        navigate(loginDestination(location.state, response.redirectTo), { replace: true });
+      }
     } catch (reason) {
       setError(reason instanceof APIError && reason.status >= 500 ? "登录服务暂时不可用，请检查服务端数据库连接" : "邮箱、手机号或密码不正确");
     } finally {
@@ -73,7 +80,7 @@ export function LoginPage() {
         <header>
           <h1 className="text-2xl font-semibold leading-8">登录管理台</h1>
           <p className="mt-2 text-sm leading-6 text-muted-foreground">
-            使用企业账号登录，系统会根据账号角色进入对应工作台。
+            {dshLogin ? "使用企业账号登录，然后确认是否授权 DeepSeek Harness 调用模型。" : "使用企业账号登录，系统会根据账号角色进入对应工作台。"}
           </p>
         </header>
         <form className="mt-8 flex flex-col gap-6" onSubmit={handleSubmit}>
@@ -115,7 +122,7 @@ export function LoginPage() {
                 disabled={oauthStarting}
                 onClick={() => {
                   setOauthStarting(true);
-                  window.location.assign(dingtalkStartURL(location.state));
+                  window.location.assign(dingtalkStartURL(location.state, dshLogin));
                 }}
                 type="button"
                 variant="outline"
@@ -147,8 +154,13 @@ export function oauthErrorMessage(code: string) {
   return oauthErrors[code] ?? oauthErrors.internal_error;
 }
 
-export function dingtalkStartURL(state: unknown) {
-  return `/api/v1/auth/dingtalk/start?redirect=${encodeURIComponent(oauthRedirect(state))}`;
+export function isDSHLogin(search: string) {
+  const flags = new URLSearchParams(search).getAll("dsh");
+  return flags.length === 1 && flags[0] === "1";
+}
+
+export function dingtalkStartURL(state: unknown, dshLogin = false) {
+  return `/api/v1/auth/dingtalk/start?redirect=${encodeURIComponent(dshLogin ? dshResumePath : oauthRedirect(state))}`;
 }
 
 function oauthRedirect(state: unknown) {

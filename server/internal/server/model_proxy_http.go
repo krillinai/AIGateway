@@ -19,11 +19,14 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/krillinai/Clawee/server/internal/accounts"
+	"github.com/krillinai/Clawee/server/internal/dshauth"
 	"github.com/krillinai/Clawee/server/internal/mcpgateway"
 )
 
 var errInvalidModelToken = errors.New("invalid model access token")
 var modelProxyAuditSequence uint64
+
+const modelAuthStatusHeader = "X-AI-Gateway-Auth-Status"
 
 const (
 	modelPolicyAllowed         = "allowed"
@@ -57,7 +60,8 @@ var modelProxyHTTPClient = &http.Client{
 }
 
 type modelBearerIdentity struct {
-	Token mcpgateway.AccountToken
+	Token    mcpgateway.AccountToken
+	dshStore dshauth.Store
 }
 
 type modelPolicyResult struct {
@@ -83,6 +87,33 @@ func resolveModelBearer(req *http.Request, store mcpgateway.Store) (modelBearerI
 	return modelBearerIdentity{Token: token}, nil
 }
 
+// Model-only credentials are resolved separately. The AccountToken shape below
+// is only a policy/audit snapshot; it is never persisted to the account token store.
+func resolveModelRequestBearer(req *http.Request, opts Options) (modelBearerIdentity, error) {
+	parts := strings.Fields(req.Header.Get("Authorization"))
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || !strings.HasPrefix(parts[1], dshTokenPrefix) {
+		return resolveModelBearer(req, opts.ProxyGateway.Store())
+	}
+	if !dshAuthEnabled(opts) || len(req.Header.Values("Authorization")) != 1 || !validBase64URL32(strings.TrimPrefix(parts[1], dshTokenPrefix)) {
+		return modelBearerIdentity{}, errInvalidModelToken
+	}
+	credential, err := opts.DSHAuthStore.Credential(req.Context(), hashOAuthState(parts[1]))
+	if errors.Is(err, dshauth.ErrNotFound) {
+		return modelBearerIdentity{}, errInvalidModelToken
+	}
+	if err != nil {
+		return modelBearerIdentity{}, err
+	}
+	status := mcpgateway.StatusActive
+	if credential.Revoked {
+		status = mcpgateway.StatusRevoked
+	}
+	return modelBearerIdentity{dshStore: opts.DSHAuthStore, Token: mcpgateway.AccountToken{
+		ID: credential.ID, UserID: credential.UserID, Fingerprint: mcpgateway.TokenFingerprint(credential.Hash),
+		Status: status, ExpiresAt: &credential.ExpiresAt, Scopes: []string{mcpgateway.AccountTokenScopeModelCall},
+	}}, nil
+}
+
 func evaluateModelPolicy(ctx context.Context, identity modelBearerIdentity, store mcpgateway.Store, accountService *accounts.Service, now time.Time) (modelPolicyResult, error) {
 	if identity.Token.Status != mcpgateway.StatusActive || (identity.Token.ExpiresAt != nil && !identity.Token.ExpiresAt.After(now)) {
 		return modelPolicyResult{Status: modelPolicyRejectedAPIKey}, nil
@@ -106,7 +137,14 @@ func evaluateModelPolicy(ctx context.Context, identity modelBearerIdentity, stor
 	if account.Status != accounts.StatusActive {
 		return modelPolicyResult{Status: modelPolicyRejectedAccount, Account: account}, nil
 	}
-	if err := store.TouchAccountToken(ctx, identity.Token.ID, now); err != nil {
+	if identity.dshStore != nil {
+		if err := identity.dshStore.UseCredential(ctx, identity.Token.ID, now); err != nil {
+			if errors.Is(err, dshauth.ErrNotFound) {
+				return modelPolicyResult{Status: modelPolicyRejectedAPIKey, Account: account}, nil
+			}
+			return modelPolicyResult{}, err
+		}
+	} else if err := store.TouchAccountToken(ctx, identity.Token.ID, now); err != nil {
 		return modelPolicyResult{}, err
 	}
 	return modelPolicyResult{Status: modelPolicyAllowed, Account: account}, nil
@@ -229,9 +267,12 @@ func beginModelRequest(c *gin.Context, opts Options, requestBody []byte, model s
 		writeModelError(c, http.StatusServiceUnavailable, "model_gateway_unavailable", "Model gateway is unavailable")
 		return modelBearerIdentity{}, accounts.Account{}, mcpgateway.ModelProxyAuditRecord{}, false
 	}
-	identity, err := resolveModelBearer(c.Request, opts.ProxyGateway.Store())
+	identity, err := resolveModelRequestBearer(c.Request, opts)
 	if err != nil {
 		if errors.Is(err, errInvalidModelToken) {
+			if strings.HasPrefix(bearerToken(c.Request), dshTokenPrefix) {
+				c.Header(modelAuthStatusHeader, "rejected")
+			}
 			writeModelError(c, http.StatusUnauthorized, "invalid_api_key", "Invalid API key")
 		} else {
 			writeModelError(c, http.StatusServiceUnavailable, "model_auth_unavailable", "Model authentication is unavailable")
@@ -276,6 +317,9 @@ func beginModelRequest(c *gin.Context, opts Options, requestBody []byte, model s
 		finalizeModelAudit(opts, audit, mcpgateway.ModelProxyAuditRejectedAccount, http.StatusServiceUnavailable, 0, "model_auth_unavailable", "account authorization is unavailable", model, nil, nil, 0, 0, false)
 		writeModelError(c, http.StatusServiceUnavailable, "model_auth_unavailable", "Model authentication is unavailable")
 		return identity, account, audit, false
+	}
+	if decision.Status != modelPolicyAllowed && identity.dshStore != nil {
+		c.Header(modelAuthStatusHeader, "rejected")
 	}
 	if decision.Status == modelPolicyRejectedAPIKey {
 		finalizeModelAudit(opts, audit, mcpgateway.ModelProxyAuditRejectedAPIKey, http.StatusForbidden, 0, "api_key_inactive", "The API key is not active", model, nil, nil, 0, 0, false)
@@ -396,6 +440,11 @@ func modelProxyTransportErrorCode(err error) string {
 func forwardModelProxyResponse(c *gin.Context, opts Options, audit mcpgateway.ModelProxyAuditRecord, response *http.Response, model string, requestContext context.Context) {
 	defer response.Body.Close()
 	for key, values := range response.Header {
+		if strings.EqualFold(key, modelAuthStatusHeader) {
+			// Only a local authentication decision may emit this signal.
+			delete(response.Header, key)
+			continue
+		}
 		if hopByHopModelProxyHeader(key) {
 			continue
 		}
@@ -547,7 +596,7 @@ func modelUpstreamURL(baseURL, path string) (string, error) {
 
 func copyModelProxyRequestHeaders(destination, source http.Header) {
 	for key, values := range source {
-		if strings.EqualFold(key, "X-Claw-Agent-ID") || strings.EqualFold(key, "X-Claw-Session-ID") || strings.EqualFold(key, "X-Claw-Turn-ID") || strings.EqualFold(key, "X-Client-Session-ID") || strings.EqualFold(key, "X-Client-Turn-ID") || strings.EqualFold(key, "X-Client-Type") || hopByHopModelProxyHeader(key) || strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "Cookie") || strings.EqualFold(key, "Host") {
+		if strings.EqualFold(key, "X-Claw-Agent-ID") || strings.EqualFold(key, "X-Claw-Session-ID") || strings.EqualFold(key, "X-Claw-Turn-ID") || strings.EqualFold(key, "X-Client-Session-ID") || strings.EqualFold(key, "X-Client-Turn-ID") || strings.EqualFold(key, "X-Client-Type") || strings.EqualFold(key, modelAuthStatusHeader) || hopByHopModelProxyHeader(key) || strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "Cookie") || strings.EqualFold(key, "Host") {
 			continue
 		}
 		for _, value := range values {

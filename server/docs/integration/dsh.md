@@ -1,0 +1,29 @@
+# DeepSeek Harness 模型授权
+
+[English](../en/integration/dsh.md) · **简体中文**
+
+此接口供 DeepSeek Harness（DSH）通过浏览器授权访问 AI Gateway 托管模型。它不签发已有的账户密钥、Web 会话或 MCP Token；每次批准并兑换都会生成独立的安装凭据，不替换其他安装的凭据。
+
+1. **探测支持**：无需登录调用 `GET /api/v1/auth/dsh`，成功返回 `{"data":{"version":1}}`。只有连接 PostgreSQL 并启用 `platform_managed` 模型网关的实例才提供这组接口。
+2. **开始授权**：客户端仅在 `127.0.0.1` 监听可用端口，生成随机 `state` 和 PKCE 验证器，在系统浏览器打开下列同源 Gateway 地址。`state` 与 `code_challenge` 均为 32 字节的无填充 base64url 编码（43 字符）；S256 挑战为 `BASE64URL(SHA256(code_verifier))`。验证器接受 RFC 7636 的 43–128 个不保留字符。回调仅允许 `http://127.0.0.1:<port>/oauth/aigateway/callback`，端口 `1`–`65535`，不得附带查询、片段或用户信息。
+
+   ```text
+   GET /api/v1/auth/dsh/authorize?redirect_uri=<url-encoded-loopback-uri>&state=<43-char-state>&code_challenge=<43-char-challenge>&code_challenge_method=S256
+   ```
+
+3. **批准或拒绝**：Gateway 复用已有登录页面及密码或已启用的钉钉登录。短期、仅浏览器可用的 HttpOnly Cookie 将用户带回原始授权请求，10 分钟后失效。登录不等于批准；必须在防 CSRF 的页面点击批准。批准后 `303` 到原回调并附带 `?code=<43字符>&state=<原值>`；拒绝后附带 `?error=access_denied&state=<原值>`，不生成授权码。客户端必须核对 `state`，然后关闭监听器。
+4. **兑换授权码**：`POST /api/v1/auth/dsh/token`，`Content-Type: application/json`，发送如下内容。授权码有效期一分钟，只能兑换一次，必须携带相同回调 URI 和正确 PKCE 验证器。无效、已经使用或过期的授权码返回 `400 invalid_grant`。
+
+   ```json
+   {"grant_type":"authorization_code","code":"<code>","redirect_uri":"http://127.0.0.1:49153/oauth/aigateway/callback","code_verifier":"<verifier>"}
+   ```
+
+   ```json
+   {"data":{"access_token":"<opaque-token>","token_type":"Bearer","expires_at":"2026-12-20T12:00:00Z","account":{"user_id":"usr_example","name":"Example"}}}
+   ```
+
+5. **调用及撤销**：使用 `Authorization: Bearer <access_token>` 访问 `GET /v1/models`、`POST /v1/chat/completions` 和 `POST /v1/responses`。Gateway 复用账户状态检查、模型组路由与模型审计；审计记录的密钥 ID 归属该安装凭据，而不是账户密钥。凭据 30 天失效，不提供刷新，仅能通过重新授权换领。`POST /api/v1/auth/dsh/revoke` 使用同一个 Bearer，返回 `204`（已撤销或找不到也返回 `204`）；不读取登录 Cookie。过期／已撤销的已知模型凭据会按现有策略返回 `403 api_key_inactive`。模型端点只在 Gateway 自身拒绝 DSH 凭据时返回 `X-AI-Gateway-Auth-Status: rejected`；上游响应中的同名头不会转发。凭据不能用于 MCP、管理端、用户端或会话接口。
+
+## 运行与安全边界
+
+[迁移 00105](../../db/migrations/00105_dsh_model_authorization.sql) 增加 DSH 专用表和一个随账户禁用执行的数据库触发器，不修改既有账户、会话、MCP Token 或模型审计数据。禁用账户会在同一事务中撤销该账户的 DSH 凭据并清除未兑换的授权码；重新启用账户不会恢复它们。回滚会移除该触发器并删除 DSH 授权记录和安装凭据。授权码、浏览器流程密钥与 Bearer 按 SHA-256 保存，不存明文。反向代理应保持 Gateway HTTPS 与 Secure 会话 Cookie，不记录授权查询、响应 Location、请求体或认证头；仅回调地址使用本机 HTTP。DSH 授权路由按进程和来源 IP 合计限流 60 次/分钟；已有受信代理地址设置允许安全解析转发来源，否则使用连接对端 IP。多实例部署可在入口设置额外限流。

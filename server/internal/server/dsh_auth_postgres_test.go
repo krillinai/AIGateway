@@ -1,0 +1,396 @@
+package server_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/krillinai/Clawee/server/internal/accounts"
+	"github.com/krillinai/Clawee/server/internal/dingtalk"
+	"github.com/krillinai/Clawee/server/internal/dshauth"
+	"github.com/krillinai/Clawee/server/internal/mcpgateway"
+	"github.com/krillinai/Clawee/server/internal/rbac"
+	"github.com/krillinai/Clawee/server/internal/server"
+	"github.com/krillinai/Clawee/server/internal/store"
+	"github.com/krillinai/Clawee/server/internal/testpostgres"
+)
+
+const (
+	dshTestPath = "/api/v1/auth/dsh"
+	dshCallback = "http://127.0.0.1:49153/oauth/aigateway/callback"
+	dshState    = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	dshVerifier = "test-verifier-0123456789012345678901234567890"
+)
+
+var dshCSRFField = regexp.MustCompile(`name="csrf" value="([A-Za-z0-9_-]{43})"`)
+
+func dshFlowURL() string {
+	challenge := sha256.Sum256([]byte(dshVerifier))
+	return dshTestPath + "/authorize?" + url.Values{
+		"redirect_uri": {dshCallback}, "state": {dshState},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(challenge[:])}, "code_challenge_method": {"S256"},
+	}.Encode()
+}
+
+func dshRequest(router http.Handler, method, path, body, mediaType, token string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if mediaType != "" {
+		r.Header.Set("Content-Type", mediaType)
+	}
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	for _, cookie := range cookies {
+		r.AddCookie(cookie)
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	return w
+}
+
+func dshExpectStatus(t *testing.T, w *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if w.Code != want {
+		t.Fatalf("status = %d, want %d: %s", w.Code, want, w.Body.String())
+	}
+}
+
+func dshConsentProof(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	dshExpectStatus(t, w, 200)
+	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Referrer-Policy") != "no-referrer" ||
+		w.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(w.Body.String(), "批准模型访问") {
+		t.Fatalf("missing consent screen or security headers: %v", w.Header())
+	}
+	match := dshCSRFField.FindStringSubmatch(w.Body.String())
+	if len(match) != 2 {
+		t.Fatal("missing consent proof")
+	}
+	return match[1]
+}
+
+func dshConsentRequest(router http.Handler, proof, decision string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	return dshRequest(router, "POST", dshTestPath+"/authorize", url.Values{"csrf": {proof}, "decision": {decision}}.Encode(), "application/x-www-form-urlencoded", "", cookies...)
+}
+
+func dshExchangeRequest(router http.Handler, code, redirect, verifier string) *httptest.ResponseRecorder {
+	payload, _ := json.Marshal(map[string]string{"grant_type": "authorization_code", "code": code, "redirect_uri": redirect, "code_verifier": verifier})
+	return dshRequest(router, "POST", dshTestPath+"/token", string(payload), "application/json", "")
+}
+
+func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, testpostgres.New(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	accountStore := accounts.NewPostgresStore(pool)
+	accountService := accounts.NewService(accounts.Config{Store: accountStore, JWTSigningKey: []byte(testJWTKey)})
+	rbacService := rbac.NewService(rbac.Config{Store: rbac.NewPostgresStore(pool), Accounts: accountService})
+	if err := rbacService.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := accountService.Register(ctx, accounts.RegisterRequest{Email: "admin-dsh@example.com", Name: "Admin", Password: "test-passw0rd!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rbacService.BootstrapAdmin(ctx, admin.Account.UserID); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := accountService.Register(ctx, accounts.RegisterRequest{Email: "dsh@example.com", Name: "<DSH Tester>", Password: "test-passw0rd!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasAdmin, err := rbacService.HasAnyPermission(ctx, reg.Account.UserID); err != nil || hasAdmin {
+		t.Fatalf("expected an ordinary account: admin=%t err=%v", hasAdmin, err)
+	}
+	if err := accountService.BindExternalIdentity(ctx, reg.Account.UserID, accounts.AccountIdentity{
+		ProviderType: "dingtalk", ProviderKey: "default", ProviderSubject: "dsh-staff", ExternalUserID: "staff-1", VerifiedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	upstreamRequests := make(chan string, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamRequests <- r.URL.Path + " " + r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-AI-Gateway-Auth-Status", "rejected")
+		_, _ = io.WriteString(w, `{"id":"test-completion","object":"chat.completion","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	defer upstream.Close()
+	modelGroups := mcpgateway.NewMemoryModelGroupStore()
+	cipher := mcpgateway.NewStaticTokenCipherForTest([]byte(testJWTKey[:32]))
+	key, err := cipher.Encrypt([]byte("test-upstream-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := modelGroups.SaveModelUpstreamAccount(ctx, mcpgateway.ModelUpstreamAccount{ID: "dsh-test-upstream", Name: "test", BaseURL: upstream.URL + "/v1", APIKeyCiphertext: key,
+		ManualModels: []string{"dsh-test-model"}, Status: mcpgateway.ModelGroupStatusActive, HealthStatus: "healthy", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := modelGroups.SaveModelGroup(ctx, mcpgateway.ModelGroupConfig{
+		ModelGroup: mcpgateway.ModelGroup{ID: "default", Name: "default", RouteStrategy: mcpgateway.ModelGroupRouteFailover, DefaultModel: "dsh-test-model", Status: mcpgateway.ModelGroupStatusActive, CreatedAt: now, UpdatedAt: now},
+		Accounts:   []mcpgateway.ModelGroupAccount{{UpstreamAccountID: "dsh-test-upstream", Priority: 0, Weight: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gatewayStore := store.NewMCPGatewayStore(pool)
+	opts := server.Options{AccountService: accountService, RBACService: rbacService, DSHAuthStore: dshauth.NewPostgresStore(pool), SessionCookieSecure: true,
+		ProxyGateway: mcpgateway.NewService(mcpgateway.Config{Store: gatewayStore}), ModelGroupStore: modelGroups, ModelUpstreamStore: modelGroups, ModelCredentialCipher: cipher,
+		MCPAuth: server.MCPAuthOptions{Enabled: true, RequiredScopes: []string{"mcp:call"}, AccountTokenStore: gatewayStore, AccountService: accountService},
+		DingTalkAuth: server.DingTalkAuthOptions{Enabled: true, ProviderKey: "default", RedirectURL: "https://gateway.test/api/v1/auth/dingtalk/callback", StateTTL: 10 * time.Minute,
+			Client: fakeDingTalkClient{member: dingtalk.Member{UnionID: "dsh-staff", UserID: "staff-1", Name: "DSH Tester", Email: "dsh@example.com"}}},
+	}
+	router := server.NewRouter(opts)
+	preflight := dshRequest(router, "GET", dshTestPath, "", "", "")
+	dshExpectStatus(t, preflight, 200)
+	if preflight.Body.String() != `{"data":{"version":1}}` {
+		t.Fatalf("preflight response: %s", preflight.Body.String())
+	}
+
+	unauthenticated := dshRequest(router, "GET", dshFlowURL(), "", "", "")
+	dshExpectStatus(t, unauthenticated, 302)
+	if unauthenticated.Header().Get("Location") != "/login?dsh=1" {
+		t.Fatal("did not enter the existing login page")
+	}
+	flow := cookieByName(t, unauthenticated.Result().Cookies(), "__Host-claw_dsh_flow")
+	if !flow.HttpOnly || !flow.Secure || flow.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("insecure flow cookie attributes")
+	}
+	dshExpectStatus(t, dshRequest(router, "GET", dshTestPath+"/resume?redirect=https://outside.invalid", "", "", ""), 400)
+
+	dshExpectStatus(t, dshRequest(router, "POST", dshTestPath+"/authorize", "csrf=fake&decision=approve", "application/x-www-form-urlencoded", "", flow), 401)
+	login := dshRequest(router, "POST", "/api/v1/auth/login", `{"email":"dsh@example.com","password":"test-passw0rd!"}`, "application/json", "", flow)
+	dshExpectStatus(t, login, 200)
+	web := cookieByName(t, login.Result().Cookies(), "claw_front_token")
+	resume := dshRequest(router, "GET", dshTestPath+"/resume?redirect=https://outside.invalid", "", "", "", flow, web)
+	dshExpectStatus(t, resume, 302)
+	if resume.Header().Get("Location") != dshFlowURL() {
+		t.Fatal("did not resume the exact pending authorize path")
+	}
+	consent := dshRequest(router, "GET", dshFlowURL(), "", "", "", flow, web)
+	proof := dshConsentProof(t, consent)
+	if strings.Contains(consent.Body.String(), "<DSH Tester>") {
+		t.Fatal("account name was not escaped")
+	}
+	dshExpectStatus(t, dshConsentRequest(router, "wrong-proof", "approve", flow, web), 403)
+	crossSite := httptest.NewRequest("POST", dshTestPath+"/authorize", strings.NewReader(url.Values{"csrf": {proof}, "decision": {"approve"}}.Encode()))
+	crossSite.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSite.AddCookie(flow)
+	crossSite.AddCookie(web)
+	blocked := httptest.NewRecorder()
+	router.ServeHTTP(blocked, crossSite)
+	dshExpectStatus(t, blocked, 403)
+	newLogin := dshRequest(router, "POST", "/api/v1/auth/login", `{"email":"dsh@example.com","password":"test-passw0rd!"}`, "application/json", "", flow)
+	dshExpectStatus(t, newLogin, 200)
+	newWeb := cookieByName(t, newLogin.Result().Cookies(), "claw_front_token")
+	dshExpectStatus(t, dshConsentRequest(router, proof, "approve", flow, newWeb), 403)
+
+	approved := dshConsentRequest(router, proof, "approve", flow, web)
+	dshExpectStatus(t, approved, 303)
+	loc, err := url.Parse(approved.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := loc.Query().Get("code")
+	if loc.Scheme+"://"+loc.Host+loc.Path != dshCallback || len(code) != 43 || loc.Query().Get("state") != dshState {
+		t.Fatal("unexpected loopback response")
+	}
+	dshExpectStatus(t, dshConsentRequest(router, proof, "approve", flow, web), 400)
+	dshExpectStatus(t, dshExchangeRequest(router, code, strings.Replace(dshCallback, "49153", "49154", 1), dshVerifier), 400)
+	dshExpectStatus(t, dshExchangeRequest(router, code, dshCallback, dshVerifier+"x"), 400)
+
+	// Two valid concurrent submissions must create only one usable credential.
+	var wg sync.WaitGroup
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for i := 0; i < cap(results); i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); results <- dshExchangeRequest(router, code, dshCallback, dshVerifier) }()
+	}
+	wg.Wait()
+	close(results)
+	var exchanged *httptest.ResponseRecorder
+	for result := range results {
+		if result.Code == 200 && exchanged == nil {
+			exchanged = result
+		} else {
+			dshExpectStatus(t, result, 400)
+		}
+	}
+	if exchanged == nil {
+		t.Fatal("no successful exchange")
+	}
+	var response struct {
+		Data struct {
+			AccessToken string    `json:"access_token"`
+			TokenType   string    `json:"token_type"`
+			ExpiresAt   time.Time `json:"expires_at"`
+			Account     struct {
+				UserID string `json:"user_id"`
+				Name   string `json:"name"`
+			} `json:"account"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(exchanged.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	token := response.Data.AccessToken
+	if !strings.HasPrefix(token, "dsh_v1_") || response.Data.TokenType != "Bearer" || response.Data.Account.UserID != reg.Account.UserID || response.Data.Account.Name != reg.Account.Name ||
+		time.Until(response.Data.ExpiresAt) < 29*24*time.Hour || time.Until(response.Data.ExpiresAt) > 30*24*time.Hour || exchanged.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("unexpected token response")
+	}
+	var credentialID, tokenHash string
+	if err := pool.QueryRow(ctx, `SELECT credential_id, token_hash FROM dsh_model_credentials WHERE user_id = $1`, reg.Account.UserID).Scan(&credentialID, &tokenHash); err != nil {
+		t.Fatal(err)
+	}
+	if tokenHash != fmt.Sprintf("%x", sha256.Sum256([]byte(token))) {
+		t.Fatal("credential was not stored as an SHA-256 hash")
+	}
+	var amount, codes int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM dsh_model_credentials), (SELECT count(*) FROM dsh_authorization_codes)`).Scan(&amount, &codes); err != nil {
+		t.Fatal(err)
+	}
+	if amount != 1 || codes != 0 {
+		t.Fatalf("expected one credential and zero codes: %d, %d", amount, codes)
+	}
+	if _, err := gatewayStore.GetAccountTokenByHash(ctx, mcpgateway.HashToken(token)); err != mcpgateway.ErrAccountTokenNotFound {
+		t.Fatalf("DSH entered the account-token store: %v", err)
+	}
+	for _, path := range []string{"/api/v1/auth/me", "/api/v1/app/model-usage", "/api/v1/admin/model-proxy/audits"} {
+		dshExpectStatus(t, dshRequest(router, "GET", path, "", "", token), 401)
+	}
+	adminLogin := dshRequest(router, "POST", "/api/v1/auth/login", `{"email":"admin-dsh@example.com","password":"test-passw0rd!"}`, "application/json", "")
+	dshExpectStatus(t, adminLogin, 200)
+	adminCookie := cookieByName(t, adminLogin.Result().Cookies(), "claw_admin_token")
+	adminCookie.Value = token
+	dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/admin/model-proxy/audits", "", "", "", adminCookie), 401)
+	dshExpectStatus(t, dshRequest(router, "POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, "application/json", token), 401)
+	dshExpectStatus(t, dshRequest(router, "GET", "/v1/models", "", "", web.Value), 401)
+	fake := dshRequest(router, "GET", "/v1/models", "", "", "dsh_v1_"+dshState)
+	dshExpectStatus(t, fake, 401)
+	if fake.Header().Get("X-AI-Gateway-Auth-Status") != "rejected" {
+		t.Fatal("unknown DSH credential missing rejection marker")
+	}
+	models := dshRequest(router, "GET", "/v1/models", "", "", token)
+	dshExpectStatus(t, models, 200)
+	if !strings.Contains(models.Body.String(), "dsh-test-model") {
+		t.Fatal("model catalog did not use account routing")
+	}
+	for _, subpath := range []string{"/chat/completions", "/responses"} {
+		completion := dshRequest(router, "POST", "/v1"+subpath, `{"model":"dsh-test-model"}`, "application/json", token)
+		dshExpectStatus(t, completion, 200)
+		if completion.Header().Get("X-AI-Gateway-Auth-Status") != "" {
+			t.Fatal("upstream was able to spoof local rejection marker")
+		}
+		select {
+		case request := <-upstreamRequests:
+			if request != "/v1"+subpath+" Bearer test-upstream-key" {
+				t.Fatal("unexpected model upstream request")
+			}
+		default:
+			t.Fatal("model upstream was not called")
+		}
+	}
+	page, err := gatewayStore.ListModelProxyAuditRecords(ctx, mcpgateway.ModelProxyAuditFilter{Limit: 10})
+	if err != nil || len(page.Items) != 3 {
+		t.Fatalf("model audit count = %d, err %v", len(page.Items), err)
+	}
+	for _, audit := range page.Items {
+		encoded, _ := json.Marshal(audit)
+		if audit.APIKeyID != credentialID || audit.UserID != reg.Account.UserID || audit.Status != mcpgateway.ModelProxyAuditSucceeded || strings.Contains(string(encoded), token) {
+			t.Fatal("model audit attribution/redaction failed")
+		}
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE dsh_model_credentials SET created_at = now() - interval '2 days', expires_at = now() - interval '1 day' WHERE credential_id = $1`, credentialID); err != nil {
+		t.Fatal(err)
+	}
+	dshExpectStatus(t, dshRequest(router, "GET", "/v1/models", "", "", token), 403)
+	if _, err := pool.Exec(ctx, `UPDATE dsh_model_credentials SET expires_at = now() + interval '1 day' WHERE credential_id = $1`, credentialID); err != nil {
+		t.Fatal(err)
+	}
+	dshExpectStatus(t, dshRequest(router, "POST", dshTestPath+"/revoke", "", "", "", web), 401)
+	dshExpectStatus(t, dshRequest(router, "POST", dshTestPath+"/revoke", "", "", web.Value), 204)
+	dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/auth/me", "", "", "", web), 200)
+	for i := 0; i < 2; i++ {
+		dshExpectStatus(t, dshRequest(router, "POST", dshTestPath+"/revoke", "", "", token), 204)
+	}
+	revoked := dshRequest(router, "GET", "/v1/models", "", "", token)
+	dshExpectStatus(t, revoked, 403)
+	if revoked.Header().Get("X-AI-Gateway-Auth-Status") != "rejected" {
+		t.Fatal("revoked credential missing rejection marker")
+	}
+
+	// Returning from existing DingTalk login also lands on consent, not issuance.
+	second := dshRequest(router, "GET", dshFlowURL(), "", "", "")
+	flow = cookieByName(t, second.Result().Cookies(), "__Host-claw_dsh_flow")
+	start := dshRequest(router, "GET", "/api/v1/auth/dingtalk/start?redirect="+url.QueryEscape(dshTestPath+"/resume"), "", "", "", flow)
+	dshExpectStatus(t, start, 302)
+	dingCookie := cookieByName(t, start.Result().Cookies(), "claw_dingtalk_oauth_state")
+	ding := dshRequest(router, "GET", "/api/v1/auth/dingtalk/callback?code=test-code&state="+dingCookie.Value, "", "", "", flow, dingCookie)
+	dshExpectStatus(t, ding, 302)
+	if ding.Header().Get("Location") != dshTestPath+"/resume" {
+		t.Fatal("DingTalk login did not resume DSH")
+	}
+	web = cookieByName(t, ding.Result().Cookies(), "claw_front_token")
+	proof = dshConsentProof(t, dshRequest(router, "GET", dshFlowURL(), "", "", "", flow, web))
+	denied := dshConsentRequest(router, proof, "deny", flow, web)
+	dshExpectStatus(t, denied, 303)
+	if denied.Header().Get("Location") != dshCallback+"?error=access_denied&state="+dshState {
+		t.Fatal("unexpected denial callback")
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM dsh_authorization_codes`).Scan(&codes); err != nil || codes != 0 {
+		t.Fatalf("denial created a code: %d, %v", codes, err)
+	}
+
+	approveAgain := func() string {
+		t.Helper()
+		consent := dshRequest(router, "GET", dshFlowURL(), "", "", "", web)
+		flow := cookieByName(t, consent.Result().Cookies(), "__Host-claw_dsh_flow")
+		approved := dshConsentRequest(router, dshConsentProof(t, consent), "approve", flow, web)
+		dshExpectStatus(t, approved, 303)
+		loc, err := url.Parse(approved.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loc.Query().Get("code")
+	}
+	live := dshExchangeRequest(router, approveAgain(), dshCallback, dshVerifier)
+	dshExpectStatus(t, live, 200)
+	if err := json.Unmarshal(live.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	liveToken := response.Data.AccessToken
+	if liveToken == token {
+		t.Fatal("installations reused a credential")
+	}
+	dshExpectStatus(t, dshRequest(router, "GET", "/v1/models", "", "", liveToken), 200)
+	unusedCode := approveAgain()
+	if _, err := accountService.UpdateAccountStatus(ctx, reg.Account.UserID, accounts.StatusDisabled); err != nil {
+		t.Fatal(err)
+	}
+	dshExpectStatus(t, dshRequest(router, "GET", "/v1/models", "", "", liveToken), 403)
+	if _, err := accountService.UpdateAccountStatus(ctx, reg.Account.UserID, accounts.StatusActive); err != nil {
+		t.Fatal(err)
+	}
+	dshExpectStatus(t, dshRequest(router, "GET", "/v1/models", "", "", liveToken), 403)
+	dshExpectStatus(t, dshExchangeRequest(router, unusedCode, dshCallback, dshVerifier), 400)
+}

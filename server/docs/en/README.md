@@ -17,6 +17,7 @@ The public repository contains only `configs/config.example.yaml`. Real configur
 ## Integration Documentation
 
 - [Clawee Agent Integration](integration/clawee-agent.md)
+- [DeepSeek Harness Model Authorization](integration/dsh.md)
 - [Upstream MCP Server Integration](integration/upstream-mcp.md)
 - [HTTP API Overview](reference/http-api.md)
 

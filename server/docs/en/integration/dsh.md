@@ -1,0 +1,29 @@
+# DeepSeek Harness Model Authorization
+
+**English** · [简体中文](../../integration/dsh.md)
+
+DeepSeek Harness (DSH) can authorize access to AI Gateway’s managed models in the browser. This flow does not issue an existing account key, web session, or MCP token to DSH. Each approved exchange creates an independent installation credential without replacing other installations’ credentials.
+
+1. **Detect support:** Call `GET /api/v1/auth/dsh` without authentication. A supported Gateway returns `{"data":{"version":1}}`. The endpoints are available only on PostgreSQL-backed Gateways with `platform_managed` model access.
+2. **Start authorization:** Listen on an available port bound only to `127.0.0.1`, generate random `state` and a PKCE verifier, then open the same-origin Gateway URL below in the system browser. `state` and `code_challenge` must be the unpadded base64url encoding of 32 bytes (43 characters). For S256, compute `BASE64URL(SHA256(code_verifier))`. The verifier may contain 43–128 RFC 7636 unreserved characters. The only allowed callback is `http://127.0.0.1:<port>/oauth/aigateway/callback` with port `1`–`65535` and no query, fragment, or user information.
+
+   ```text
+   GET /api/v1/auth/dsh/authorize?redirect_uri=<url-encoded-loopback-uri>&state=<43-char-state>&code_challenge=<43-char-challenge>&code_challenge_method=S256
+   ```
+
+3. **Approve or deny:** The Gateway reuses its login page with password sign-in or DingTalk where enabled. A short-lived, browser-only HttpOnly cookie resumes the original authorization request and expires after ten minutes. Signing in does not approve the grant; the user must approve it on a CSRF-protected page. Approval returns `303` to the original callback with `?code=<43-char-code>&state=<original-value>`. Denial returns `?error=access_denied&state=<original-value>` and issues no code. The client must verify `state` before closing the listener.
+4. **Exchange the code:** Send the following JSON to `POST /api/v1/auth/dsh/token` with `Content-Type: application/json`. The code is valid for one minute and may be redeemed only once. The redirect URI must match exactly and the PKCE verifier must be correct. An invalid, consumed, or expired code returns `400 invalid_grant`.
+
+   ```json
+   {"grant_type":"authorization_code","code":"<code>","redirect_uri":"http://127.0.0.1:49153/oauth/aigateway/callback","code_verifier":"<verifier>"}
+   ```
+
+   ```json
+   {"data":{"access_token":"<opaque-token>","token_type":"Bearer","expires_at":"2026-12-20T12:00:00Z","account":{"user_id":"usr_example","name":"Example"}}}
+   ```
+
+5. **Call models and revoke:** Use `Authorization: Bearer <access_token>` for `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/responses`. The Gateway applies the existing account-status policy, model-group routing, and model audit; the audit key ID identifies the installation credential, not the account key. The credential expires in 30 days and cannot be refreshed; authorize again to replace it. `POST /api/v1/auth/dsh/revoke` with the same Bearer returns `204`, including for an already revoked or unknown token. It does not use login cookies. Known expired or revoked model credentials return the existing `403 api_key_inactive` error. Model endpoints send `X-AI-Gateway-Auth-Status: rejected` only when the Gateway itself rejects a DSH credential; the same header is stripped from upstream responses. The credential cannot call MCP, admin, app, or session endpoints.
+
+## Operation and Security Boundaries
+
+[Migration 00105](../../../db/migrations/00105_dsh_model_authorization.sql) adds DSH-specific tables and an account-disable trigger, without rewriting existing account, session, MCP token, or model audit data. Disabling an account revokes its DSH credentials and invalidates outstanding codes in the same transaction. Re-enabling the account does not restore them. Rolling the migration back removes the trigger, DSH grants, and installation credentials. Authorization codes, browser flow secrets, and Bearers are stored as SHA-256 hashes, never plaintext. Reverse proxies should preserve Gateway HTTPS and Secure session cookies and avoid logging authorization queries, response Location headers, bodies, or authentication headers. Only the loopback callback uses local HTTP. DSH routes share a per-process rate limit of 60 requests per minute per source IP. An existing trusted-proxy configuration enables safe forwarded IP resolution; otherwise the peer IP is used. Multi-instance deployments can add an ingress rate limit.

@@ -7,7 +7,7 @@ import { authMethods, login } from "@/lib/auth-api";
 import { APIError } from "@/lib/api";
 import { ThemeProvider } from "@/components/theme-provider";
 
-import { dingtalkStartURL, LoginPage, oauthErrorMessage } from "./login";
+import { dingtalkStartURL, isDSHLogin, LoginPage, oauthErrorMessage } from "./login";
 
 vi.mock("@/lib/auth-api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/auth-api")>("@/lib/auth-api");
@@ -148,6 +148,14 @@ describe("LoginPage", () => {
     expect(dingtalkStartURL({ from: "/admin/accounts" })).toBe("/api/v1/auth/dingtalk/start?redirect=%2Fadmin%2Faccounts");
     expect(dingtalkStartURL({ from: "//evil.example" })).toBe("/api/v1/auth/dingtalk/start?redirect=%2Fadmin");
     expect(dingtalkStartURL({ from: "/profile" })).toBe("/api/v1/auth/dingtalk/start?redirect=%2Fadmin");
+  });
+
+  it("continues DSH through a fixed same-origin route, not a query redirect", () => {
+    const search = "?dsh=1&redirect=https://outside.invalid&oauth_provider=dingtalk";
+    expect(isDSHLogin(search)).toBe(true);
+    expect(isDSHLogin("?dsh=1&dsh=0")).toBe(false);
+    expect(isDSHLogin("?dsh=https://outside.invalid")).toBe(false);
+    expect(dingtalkStartURL({ from: "https://outside.invalid" }, isDSHLogin(search))).toBe("/api/v1/auth/dingtalk/start?redirect=%2Fapi%2Fv1%2Fauth%2Fdsh%2Fresume");
   });
 
   it("maps every stable oauth error without exposing unknown text", () => {

@@ -24,6 +24,7 @@ import (
 	"github.com/krillinai/Clawee/server/internal/cloudskills"
 	"github.com/krillinai/Clawee/server/internal/dataaccess"
 	"github.com/krillinai/Clawee/server/internal/dingtalk"
+	"github.com/krillinai/Clawee/server/internal/dshauth"
 	"github.com/krillinai/Clawee/server/internal/feedback"
 	"github.com/krillinai/Clawee/server/internal/knowledge"
 	"github.com/krillinai/Clawee/server/internal/mcpauth"
@@ -52,6 +53,7 @@ type Options struct {
 	AgentProvisioningService *agentprovisioning.Service
 	AgentPromptPolicyService *agentprompt.Service
 	AccountService           *accounts.Service
+	DSHAuthStore             dshauth.Store
 	AccountGovernanceService *accountgovernance.Service
 	RBACService              *rbac.Service
 	DataAccessService        *dataaccess.Service
@@ -241,15 +243,14 @@ func NewRouter(opts Options) http.Handler {
 	appAPI.Use(unifiedAPIResponse())
 	adminAPI.Use(unifiedAPIResponse())
 
-	mountDingTalkBrowserRoutes(api, opts, authCookieConfig{
-		FrontendName: cookieName, AdminName: adminCookieName, Secure: opts.SessionCookieSecure,
-	})
+	cookies := authCookieConfig{FrontendName: cookieName, AdminName: adminCookieName, Secure: opts.SessionCookieSecure}
+	mountDingTalkBrowserRoutes(api, opts, cookies)
 	mountSkillApprovalCallback(api, opts)
 	mountBilibiliCallbackRoute(api, opts)
 
-	mountAuthRoutes(authAPI, opts, authCookieConfig{
-		FrontendName: cookieName, AdminName: adminCookieName, Secure: opts.SessionCookieSecure,
-	})
+	mountAuthRoutes(authAPI, opts, cookies)
+	// Browser OAuth routes must preserve redirects instead of normalizing JSON responses.
+	mountDSHAuthRoutes(api.Group("/auth"), opts, cookies)
 
 	mountMCPEndpoints(router, opts)
 	if modelAccessMode(opts) == ModelAccessPlatformManaged {
