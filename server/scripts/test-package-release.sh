@@ -89,6 +89,10 @@ if ! grep -Fxq './configs/config.example.yaml' "$PACKAGE_LIST"; then
   printf 'release package is missing configs/config.example.yaml\n' >&2
   exit 1
 fi
+if ! grep -Fxq './deploy/docker-compose.aigateway.yaml' "$PACKAGE_LIST"; then
+  printf 'release package is missing the aigateway PostgreSQL Compose file\n' >&2
+  exit 1
+fi
 if ! grep -Fxq './release-manifest.json' "$PACKAGE_LIST"; then
   printf 'release package is missing release-manifest.json\n' >&2
   exit 1

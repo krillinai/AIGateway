@@ -31,6 +31,7 @@ CGO_ENABLED=0 GOOS="$TARGET_GOOS" GOARCH="$TARGET_GOARCH" go build -trimpath -ld
 
 cp "$EXAMPLE_CONFIG" "$BUILD_DIR/configs/config.example.yaml"
 cp "$ROOT_DIR/deploy/docker-compose.yaml" "$BUILD_DIR/deploy/docker-compose.yaml"
+cp "$ROOT_DIR/deploy/docker-compose.aigateway.yaml" "$BUILD_DIR/deploy/docker-compose.aigateway.yaml"
 cp "$ROOT_DIR/deploy/start.sh" "$BUILD_DIR/deploy/start.sh"
 cp "$ROOT_DIR/deploy/stop.sh" "$BUILD_DIR/deploy/stop.sh"
 cp "$ROOT_DIR/deploy/restart.sh" "$BUILD_DIR/deploy/restart.sh"

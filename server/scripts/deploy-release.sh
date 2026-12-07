@@ -11,6 +11,7 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   scripts/deploy-release.sh ubuntu
+  scripts/deploy-release.sh aigateway
   scripts/deploy-release.sh belead
   scripts/deploy-release.sh all
 EOF
@@ -223,7 +224,8 @@ build_package() {
 
 deploy_target() {
   local target="$1"
-  local ssh_host deploy_dir arch service config_path requires_docker config_source package package_checksum remote_package remote_config package_name release_id
+  local ssh_host deploy_dir arch service config_path requires_docker compose_file config_source server_addr gateway_port
+  local package package_checksum remote_package remote_config package_name release_id
 
   ssh_host="$(server_value "$target" ssh)"
   deploy_dir="$(server_value "$target" deploy_dir)"
@@ -231,6 +233,8 @@ deploy_target() {
   service="$(server_value "$target" service)"
   config_path="$(server_value "$target" config)"
   requires_docker="$(server_value "$target" requires_docker)"
+  compose_file="$(server_value "$target" compose_file)"
+  compose_file="${compose_file:-deploy/docker-compose.yaml}"
 
   if [[ -z "$ssh_host" || -z "$deploy_dir" || -z "$arch" || -z "$service" || -z "$config_path" || -z "$requires_docker" ]]; then
     fail "missing server config for target: $target"
@@ -242,9 +246,18 @@ deploy_target() {
   if [[ ! "$config_path" =~ ^configs/[A-Za-z0-9._-]+\.ya?ml$ ]]; then
     fail "invalid config path for target $target: $config_path"
   fi
+  if [[ ! "$compose_file" =~ ^deploy/[A-Za-z0-9._-]+\.ya?ml$ ]]; then
+    fail "invalid compose file path for target $target: $compose_file"
+  fi
   config_source="$CONFIG_ROOT/$config_path"
   if [[ ! -f "$config_source" ]]; then
     fail "config file not found for target $target: $config_source"
+  fi
+  server_addr="$(yq -r '.server.addr // "0.0.0.0:1904"' "$config_source")"
+  gateway_port="${server_addr##*:}"
+  if [[ "$server_addr" != *:* || ! "$gateway_port" =~ ^[0-9]{1,5}$ ]] ||
+     (( 10#$gateway_port < 1 || 10#$gateway_port > 65535 )); then
+    fail "invalid server.addr for target $target: $server_addr"
   fi
 
   ensure_service_unit "$target" "$ssh_host" "$deploy_dir" "$service" "$config_path"
@@ -270,11 +283,12 @@ deploy_target() {
 
   printf '[%s] deploying on remote host\n' "$target"
   ssh "$ssh_host" \
-    "DEPLOY_DIR='$deploy_dir' SERVICE_NAME='$service' CONFIG_PATH='$config_path' REQUIRES_DOCKER='$requires_docker' REMOTE_PACKAGE='$remote_package' REMOTE_CONFIG='$remote_config' PACKAGE_SHA256='$package_checksum' RELEASE_ID='$release_id' bash -s" <<'REMOTE_SCRIPT'
+    "DEPLOY_DIR='$deploy_dir' SERVICE_NAME='$service' CONFIG_PATH='$config_path' REQUIRES_DOCKER='$requires_docker' COMPOSE_FILE='$compose_file' GATEWAY_PORT='$gateway_port' REMOTE_PACKAGE='$remote_package' REMOTE_CONFIG='$remote_config' PACKAGE_SHA256='$package_checksum' RELEASE_ID='$release_id' bash -s" <<'REMOTE_SCRIPT'
 set -Eeuo pipefail
 
 SERVICE_UNIT="$SERVICE_NAME"
-VERSION_URL="${VERSION_URL:-http://127.0.0.1:1904/version}"
+GATEWAY_URL="http://127.0.0.1:$GATEWAY_PORT"
+VERSION_URL="${VERSION_URL:-$GATEWAY_URL/version}"
 SERVICE_STOPPED=0
 DOCKER_COMMAND=()
 DATABASE_PASSWORD=""
@@ -341,10 +355,10 @@ configure_docker_command() {
 docker_compose() {
   if [[ "${DOCKER_COMMAND[0]}" == "sudo" ]]; then
     sudo -n env "CLAWEE_POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
-      docker compose -f deploy/docker-compose.yaml "$@"
+      docker compose -f "$COMPOSE_FILE" "$@"
   else
     CLAWEE_POSTGRES_PASSWORD="$DATABASE_PASSWORD" \
-      "${DOCKER_COMMAND[@]}" compose -f deploy/docker-compose.yaml "$@"
+      "${DOCKER_COMMAND[@]}" compose -f "$COMPOSE_FILE" "$@"
   fi
 }
 
@@ -477,12 +491,12 @@ wait_for_postgres() {
     printf '[remote] postgres readiness attempt %s/60\n' "$attempt"
     if [[ "${DOCKER_COMMAND[0]}" == "sudo" ]]; then
       if timeout 10 sudo -n env "CLAWEE_POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
-        docker compose -f deploy/docker-compose.yaml \
+        docker compose -f "$COMPOSE_FILE" \
         exec -T postgres pg_isready -U claw_gateway -d claw_gateway </dev/null; then
         return 0
       fi
     elif timeout 10 env "CLAWEE_POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
-      "${DOCKER_COMMAND[@]}" compose -f deploy/docker-compose.yaml \
+      "${DOCKER_COMMAND[@]}" compose -f "$COMPOSE_FILE" \
       exec -T postgres pg_isready -U claw_gateway -d claw_gateway </dev/null; then
       return 0
     fi
@@ -521,6 +535,10 @@ printf '[remote] verifying release package archive\n'
 tar -tzf "$REMOTE_PACKAGE" >/dev/null
 if tar -tzf "$REMOTE_PACKAGE" | grep -Eq '(^|/)(config\.ya?ml|\.env)$'; then
   printf '[remote] release package must not contain private config or .env files\n' >&2
+  exit 1
+fi
+if [[ "$REQUIRES_DOCKER" == "true" ]] && ! tar -tzf "$REMOTE_PACKAGE" "./$COMPOSE_FILE" >/dev/null; then
+  printf '[remote] release package is missing %s\n' "$COMPOSE_FILE" >&2
   exit 1
 fi
 if [[ ! -f "$REMOTE_CONFIG" ]]; then
@@ -595,7 +613,9 @@ if [[ -z "$new_pid" || "$new_pid" == "0" ]]; then
   exit 1
 fi
 
-deploy/healthcheck.sh </dev/null
+HEALTH_URL="${HEALTH_URL:-$GATEWAY_URL/healthz}" \
+READY_URL="${READY_URL:-$GATEWAY_URL/readyz}" \
+  deploy/healthcheck.sh </dev/null
 print_version
 SERVICE_STOPPED=0
 printf '[remote] deployed %s\n' "$RELEASE_ID"
