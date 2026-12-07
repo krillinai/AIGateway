@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,22 +39,11 @@ const (
 var (
 	dshRedirectPattern = regexp.MustCompile(`^http://127\.0\.0\.1:([1-9][0-9]{0,4})/oauth/aigateway/callback$`)
 	dshVerifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
-	dshConsentPage     = template.Must(template.New("dsh-consent").Parse(`<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>授权 DeepSeek Harness</title><style>
-body{color-scheme:light dark;font:1rem/1.6 system-ui,sans-serif;margin:10vh auto;padding:0 1rem;max-width:38rem}
-form{display:flex;gap:.75rem;flex-wrap:wrap}button{font:inherit;padding:.45rem .85rem}
-code{overflow-wrap:anywhere}</style></head>
-<body><main><h1>授权 DeepSeek Harness</h1>
-<p>是否允许本机 DeepSeek Harness 使用账户 <strong>{{.Name}}</strong> 调用 AI Gateway 模型？</p>
-<p>此授权有效期为 30 天，仅用于模型调用；调用遵循账户的模型路由和审计策略。不授予管理台、用户端 API 或 MCP 访问权限。</p>
-<p>回调地址：<code>{{.Redirect}}</code>。如未主动从本机发起连接，请选择拒绝。</p>
-<form method="post" action="/api/v1/auth/dsh/authorize">
-<input type="hidden" name="csrf" value="{{.CSRF}}">
-<button type="submit" name="decision" value="deny">拒绝</button>
-<button type="submit" name="decision" value="approve">批准模型访问</button>
-</form></main></body></html>`))
+	dshConsentPage     = template.Must(template.New("dsh-consent").Parse(dshConsentHTML))
 )
+
+//go:embed dsh_consent.html
+var dshConsentHTML string
 
 func dshAuthEnabled(opts Options) bool {
 	return opts.DSHAuthStore != nil && opts.AccountService != nil && opts.ProxyGateway != nil && modelAccessMode(opts) == ModelAccessPlatformManaged
@@ -194,8 +184,14 @@ func (h dshAuthHandler) authorize(c *gin.Context) {
 	c.Header("X-Frame-Options", "DENY")
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Content-Type", "text/html; charset=utf-8")
-	_ = dshConsentPage.Execute(c.Writer, struct{ Name, Redirect, CSRF string }{
-		identity.Account.DisplayName(), req.redirect, dshConsentCSRF(flow, identity.Principal.SessionID),
+	_ = dshConsentPage.Execute(c.Writer, struct {
+		Name, Redirect, CSRF string
+		DurationDays         int
+	}{
+		Name:         identity.Account.DisplayName(),
+		Redirect:     req.redirect,
+		CSRF:         dshConsentCSRF(flow, identity.Principal.SessionID),
+		DurationDays: int(dshCredentialTTL / (24 * time.Hour)),
 	})
 }
 
