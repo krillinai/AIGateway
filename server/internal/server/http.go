@@ -251,6 +251,7 @@ func NewRouter(opts Options) http.Handler {
 	mountAuthRoutes(authAPI, opts, cookies)
 	// Browser OAuth routes must preserve redirects instead of normalizing JSON responses.
 	mountDSHAuthRoutes(api.Group("/auth"), opts, cookies)
+	mountDSHRoutes(api, opts)
 
 	mountMCPEndpoints(router, opts)
 	if modelAccessMode(opts) == ModelAccessPlatformManaged {

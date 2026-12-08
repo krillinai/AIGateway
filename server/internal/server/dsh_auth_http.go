@@ -26,14 +26,16 @@ import (
 )
 
 const (
-	dshAuthPath         = "/api/v1/auth/dsh"
-	dshAuthorizePath    = dshAuthPath + "/authorize"
-	dshResumePath       = dshAuthPath + "/resume"
-	dshTokenPrefix      = "dsh_v1_"
-	dshBrowserTTL       = 10 * time.Minute
-	dshCodeTTL          = time.Minute
-	dshCredentialTTL    = 30 * 24 * time.Hour
-	dshRequestBodyLimit = 4096
+	dshAuthPath          = "/api/v1/auth/dsh"
+	dshAuthorizePath     = dshAuthPath + "/authorize"
+	dshResumePath        = dshAuthPath + "/resume"
+	dshTokenPrefix       = "dsh_v1_"
+	dshAuthStatusHeader  = "X-AI-Gateway-Auth-Status"
+	dshAccountContextKey = "dshAccount"
+	dshBrowserTTL        = 10 * time.Minute
+	dshCodeTTL           = time.Minute
+	dshCredentialTTL     = 30 * 24 * time.Hour
+	dshRequestBodyLimit  = 4096
 )
 
 var (
@@ -54,13 +56,63 @@ func mountDSHAuthRoutes(auth *gin.RouterGroup, opts Options, cookies authCookieC
 		return
 	}
 	h := dshAuthHandler{store: opts.DSHAuthStore, accounts: opts.AccountService, cookies: cookies, logger: opts.Logger}
-	group := auth.Group("/dsh", dshRateLimit(opts.FeedbackTrustedProxies))
+	group := auth.Group("/dsh", dshRateLimit(opts.FeedbackTrustedProxies, "no-store"))
 	group.GET("", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"data": gin.H{"version": 1}}) })
 	group.GET("/authorize", h.authorize)
 	group.POST("/authorize", h.consent)
 	group.GET("/resume", h.resume)
 	group.POST("/token", h.token)
 	group.POST("/revoke", h.revoke)
+}
+
+func mountDSHRoutes(api *gin.RouterGroup, opts Options) {
+	if !dshAuthEnabled(opts) {
+		return
+	}
+	group := api.Group("/dsh", dshRateLimit(opts.FeedbackTrustedProxies, "private, no-store"), requireDSHAccount(opts))
+	group.GET("/me", handleDSHMe(opts.AccountService))
+}
+
+func requireDSHAccount(opts Options) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		account, err := authenticateDSHAccount(c.Request, opts)
+		if errors.Is(err, dshauth.ErrNotFound) {
+			c.Header("WWW-Authenticate", "Bearer")
+			c.Header(dshAuthStatusHeader, "rejected")
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"code": "unauthorized", "message": "DSH 凭据无效"}})
+			return
+		}
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"code": "dsh_auth_unavailable", "message": "DSH 认证服务暂不可用"}})
+			return
+		}
+		c.Set(dshAccountContextKey, account)
+		c.Next()
+	}
+}
+
+func authenticateDSHAccount(req *http.Request, opts Options) (accounts.Account, error) {
+	credential, err := lookupDSHCredential(req, opts.DSHAuthStore, bearerToken(req))
+	if err != nil {
+		return accounts.Account{}, err
+	}
+	if credential.Revoked || !credential.ExpiresAt.After(time.Now()) {
+		return accounts.Account{}, dshauth.ErrNotFound
+	}
+	ctx := req.Context()
+	account, err := opts.AccountService.Account(ctx, credential.UserID)
+	if errors.Is(err, accounts.ErrAccountNotFound) || (err == nil && account.Status != accounts.StatusActive) {
+		return accounts.Account{}, dshauth.ErrNotFound
+	}
+	if err != nil {
+		return accounts.Account{}, err
+	}
+	// Recheck expiry and revocation while recording use, in case the credential
+	// changed during the account lookup.
+	if err := opts.DSHAuthStore.UseCredential(ctx, credential.ID, time.Now().UTC()); err != nil {
+		return accounts.Account{}, err
+	}
+	return account, nil
 }
 
 type dshAuthHandler struct {
@@ -344,13 +396,23 @@ func (h dshAuthHandler) revoke(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-func dshRateLimit(trustedProxies []string) gin.HandlerFunc {
+// lookupDSHCredential leaves expiry and revocation decisions to the caller so
+// model routes can audit recognized credentials before rejecting them.
+func lookupDSHCredential(req *http.Request, store dshauth.Store, token string) (dshauth.Credential, error) {
+	secret, ok := strings.CutPrefix(token, dshTokenPrefix)
+	if !ok || len(req.Header.Values("Authorization")) != 1 || !validBase64URL32(secret) {
+		return dshauth.Credential{}, dshauth.ErrNotFound
+	}
+	return store.Credential(req.Context(), hashOAuthState(token))
+}
+
+func dshRateLimit(trustedProxies []string, cacheControl string) gin.HandlerFunc {
 	const minute = time.Minute
 	var mu sync.Mutex
 	var reset time.Time
 	counts := map[string]int{}
 	return func(c *gin.Context) {
-		c.Header("Cache-Control", "no-store")
+		c.Header("Cache-Control", cacheControl)
 		c.Header("Pragma", "no-cache")
 		c.Header("Referrer-Policy", "no-referrer")
 		key := feedbackClientIP(c.Request, trustedProxies)

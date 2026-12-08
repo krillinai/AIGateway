@@ -72,7 +72,8 @@ func dshConsentProof(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
 	dshExpectStatus(t, w, 200)
 	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Referrer-Policy") != "no-referrer" ||
-		w.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(w.Body.String(), "批准模型访问") {
+		w.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(w.Body.String(), "批准访问") ||
+		!strings.Contains(w.Body.String(), "账号资料（账号 ID、名称和头像）") {
 		t.Fatalf("missing consent screen or security headers: %v", w.Header())
 	}
 	match := dshCSRFField.FindStringSubmatch(w.Body.String())
@@ -284,6 +285,23 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 	dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/admin/model-proxy/audits", "", "", "", adminCookie), 401)
 	dshExpectStatus(t, dshRequest(router, "POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, "application/json", token), 401)
 	dshExpectStatus(t, dshRequest(router, "GET", "/v1/models", "", "", web.Value), 401)
+	const profilePath = "/api/v1/dsh/me"
+	dshExpectStatus(t, dshRequest(router, "GET", profilePath, "", "", "", web), 401)
+	profile := dshRequest(router, "GET", profilePath, "", "", token)
+	dshExpectStatus(t, profile, 200)
+	var profileResponse struct {
+		Data struct {
+			UserID string          `json:"user_id"`
+			Name   string          `json:"name"`
+			Avatar json.RawMessage `json:"avatar"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(profile.Body.Bytes(), &profileResponse); err != nil {
+		t.Fatal(err)
+	}
+	if profileResponse.Data.UserID != reg.Account.UserID || profileResponse.Data.Name != reg.Account.Name || string(profileResponse.Data.Avatar) != "null" || profile.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatal("installation credential did not return the expected private account profile")
+	}
 	fake := dshRequest(router, "GET", "/v1/models", "", "", "dsh_v1_"+dshState)
 	dshExpectStatus(t, fake, 401)
 	if fake.Header().Get("X-AI-Gateway-Auth-Status") != "rejected" {
@@ -337,6 +355,11 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 	dshExpectStatus(t, revoked, 403)
 	if revoked.Header().Get("X-AI-Gateway-Auth-Status") != "rejected" {
 		t.Fatal("revoked credential missing rejection marker")
+	}
+	profile = dshRequest(router, "GET", profilePath, "", "", token)
+	dshExpectStatus(t, profile, 401)
+	if profile.Header().Get("X-AI-Gateway-Auth-Status") != "rejected" {
+		t.Fatal("profile response did not identify the revoked credential")
 	}
 
 	// Returning from existing DingTalk login also lands on consent, not issuance.

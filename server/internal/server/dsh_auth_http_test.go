@@ -40,7 +40,7 @@ func TestDSHAuthorizeOnlyAcceptsExactLoopbackCallbackAndPKCE(t *testing.T) {
 
 func TestDSHRateLimitIgnoresUntrustedForwardedIP(t *testing.T) {
 	router := gin.New()
-	router.GET(dshAuthPath, dshRateLimit(nil), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET(dshAuthPath, dshRateLimit(nil, "no-store"), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	for i := 0; i <= 60; i++ {
 		r := httptest.NewRequest("GET", dshAuthPath, nil)
 		r.Header.Set("X-Forwarded-For", "192.0.2."+string(rune('A'+i)))
