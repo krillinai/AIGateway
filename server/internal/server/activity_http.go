@@ -110,16 +110,20 @@ func handleActivityStatistics(opts Options) gin.HandlerFunc {
 }
 
 func requireAgentActivityRead(c *gin.Context, opts Options) bool {
+	account, _ := currentAccount(c)
+	return requireAgentActivityReadFor(c, opts, account.UserID)
+}
+
+func requireAgentActivityReadFor(c *gin.Context, opts Options, userID string) bool {
 	if opts.DataAccessService == nil {
 		activityError(c, http.StatusServiceUnavailable, "data_authorization_unavailable", "数据授权服务不可用")
 		return false
 	}
-	account, ok := currentAccount(c)
-	if !ok {
+	if userID == "" {
 		activityError(c, http.StatusUnauthorized, "unauthorized", "未登录")
 		return false
 	}
-	allowed, err := opts.DataAccessService.HasAction(c.Request.Context(), account.UserID, dataaccess.ResourceDataView, dataaccess.ViewAgentActivity, dataaccess.ActionRead)
+	allowed, err := opts.DataAccessService.HasAction(c.Request.Context(), userID, dataaccess.ResourceDataView, dataaccess.ViewAgentActivity, dataaccess.ActionRead)
 	if err != nil {
 		activityError(c, http.StatusServiceUnavailable, "data_authorization_unavailable", "数据授权服务不可用")
 		return false

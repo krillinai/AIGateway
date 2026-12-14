@@ -32,8 +32,10 @@ DeepSeek Harness（DSH）通过浏览器授权访问 AI Gateway 托管模型和�
 
    有可用头像时，`avatar` 为 `{"content_type":"image/png","data_base64":"<base64>"}`，其中 `content_type` 为 `image/jpeg`、`image/png` 或默认头像使用的 `image/svg+xml`。PNG/JPEG 缩略图保持原始宽高比，不放大，最长边不超过 96 像素；头像不会因为 96 KiB 的额外限制被丢弃。头像缺失、不可用或无法安全解码时，仍返回账户资料，`avatar` 为 `null`。无效、已撤销、过期凭据或非活跃账户返回 `401`，并带 `X-AI-Gateway-Auth-Status: rejected`；认证服务故障返回 `503`，不带此标记。此接口不产生模型审计记录。
 
+7. **查看 Agent 动态**。使用同一个安装凭据调用 `GET /api/v1/dsh/activity/runtime`。Gateway 每次请求检查当前账号的 `agent_activity/read` 权限。已有安装凭据在账号具备权限时可直接读取，沿用当前登录。响应的 `data.summary` 包含 Agent 总数、在线数、工作中、阻塞和错误数，`data.agents` 返回 `collector_id`、`agent_id`、`status` 和 `last_seen_at`。管理员撤回数据视图权限后返回 `403 data_view_forbidden`，模型调用仍按原有授权执行。凭据失效返回 `401` 和 `X-AI-Gateway-Auth-Status: rejected`。
+
 ## 运行与安全边界
 
-**从仅支持模型调用的版本升级时**，尚未失效的 DSH 凭据也能读取账户资料，升级不会自动撤销。生产环境运维人员应在开放新接口前撤销已有 DSH 凭据，并请用户通过更新后的授权页面重新批准。
+升级后仍可使用有效的 DSH 安装凭据。账号具备 Agent 动态的读取权限时，用户可以用现有凭据访问运行状态。
 
-[迁移 00105](../../db/migrations/00105_dsh_model_authorization.sql) 增加 DSH 专用表和一个随账户禁用执行的数据库触发器，不修改既有账户、会话、MCP Token 或模型审计数据。禁用账户会在同一事务中撤销该账户的 DSH 凭据并清除未兑换的授权码；重新启用账户不会恢复它们。回滚会移除该触发器并删除 DSH 授权记录和安装凭据。授权码、浏览器流程密钥与 Bearer 按 SHA-256 保存，不存明文。反向代理应保持 Gateway HTTPS 与 Secure 会话 Cookie，不记录授权查询、响应 Location、请求体或认证头；仅回调地址使用本机 HTTP。DSH 授权路由按进程和来源 IP 合计限流 60 次/分钟；`/api/v1/dsh/me` 使用独立的 60 次/分钟限额。超过限额返回 `429` 和 `Retry-After`。已有受信代理地址设置允许安全解析转发来源，否则使用连接对端 IP。多实例部署可在入口设置额外限流。
+[迁移 00105](../../db/migrations/00105_dsh_model_authorization.sql) 增加 DSH 专用表和一个随账户禁用执行的数据库触发器，不修改既有账户、会话、MCP Token 或模型审计数据。禁用账户会在同一事务中撤销该账户的 DSH 凭据并清除未兑换的授权码；重新启用账户不会恢复它们。回滚会移除该触发器并删除 DSH 授权记录和安装凭据。授权码、浏览器流程密钥与 Bearer 按 SHA-256 保存，不存明文。反向代理应保持 Gateway HTTPS 与 Secure 会话 Cookie，不记录授权查询、响应 Location、请求体或认证头；仅回调地址使用本机 HTTP。DSH 授权路由按进程和来源 IP 合计限流 60 次/分钟；`/api/v1/dsh` 下的资料和动态接口共用另一组 60 次/分钟限额。超过限额返回 `429` 和 `Retry-After`。已有受信代理地址设置允许安全解析转发来源，否则使用连接对端 IP。多实例部署可在入口设置额外限流。

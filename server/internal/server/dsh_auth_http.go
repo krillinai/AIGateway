@@ -71,6 +71,15 @@ func mountDSHRoutes(api *gin.RouterGroup, opts Options) {
 	}
 	group := api.Group("/dsh", dshRateLimit(opts.FeedbackTrustedProxies, "private, no-store"), requireDSHAccount(opts))
 	group.GET("/me", handleDSHMe(opts.AccountService))
+	if opts.OfficeDashboardAPI != nil {
+		runtime := opts.OfficeDashboardAPI.DSHRuntimeHandler()
+		group.GET("/activity/runtime", func(c *gin.Context) {
+			account := c.MustGet(dshAccountContextKey).(accounts.Account)
+			if requireAgentActivityReadFor(c, opts, account.UserID) {
+				runtime.ServeHTTP(c.Writer, c.Request)
+			}
+		})
+	}
 }
 
 func requireDSHAccount(opts Options) gin.HandlerFunc {

@@ -51,3 +51,48 @@ func (api *DashboardAPI) RuntimeHandler() http.Handler {
 		}{dashboard.SchemaVersion, "organization", snapshot.ServerTime, snapshot.Summary, agents})
 	})
 }
+
+type dshRuntimeSummary struct {
+	TotalAgents   int `json:"total_agents"`
+	OnlineAgents  int `json:"online_agents"`
+	WorkingAgents int `json:"working_agents"`
+	BlockedAgents int `json:"blocked_agents"`
+	ErrorAgents   int `json:"error_agents"`
+}
+
+type dshRuntimeAgent struct {
+	CollectorID string    `json:"collector_id"`
+	AgentID     string    `json:"agent_id"`
+	Status      string    `json:"status"`
+	LastSeenAt  time.Time `json:"last_seen_at"`
+}
+
+// DSHRuntimeHandler projects the organization snapshot to the fields shown in DSH.
+func (api *DashboardAPI) DSHRuntimeHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		snapshot, err := api.reader.OfficeSnapshot(r.Context(), api.receivedAt())
+		if err != nil {
+			writeDashboardError(w, err)
+			return
+		}
+		agents := make([]dshRuntimeAgent, 0, len(snapshot.Agents))
+		for _, agent := range snapshot.Agents {
+			agents = append(agents, dshRuntimeAgent{
+				CollectorID: agent.CollectorID, AgentID: agent.AgentID,
+				Status: agent.Status, LastSeenAt: agent.LastSeenAt,
+			})
+		}
+		summary := snapshot.Summary
+		writeJSON(w, http.StatusOK, map[string]any{"data": struct {
+			Summary dshRuntimeSummary `json:"summary"`
+			Agents  []dshRuntimeAgent `json:"agents"`
+		}{
+			Summary: dshRuntimeSummary{
+				TotalAgents: summary.TotalAgents, OnlineAgents: summary.OnlineAgents,
+				WorkingAgents: summary.WorkingAgents, BlockedAgents: summary.BlockedAgents,
+				ErrorAgents: summary.ErrorAgents,
+			},
+			Agents: agents,
+		}})
+	})
+}
