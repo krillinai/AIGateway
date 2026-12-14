@@ -673,6 +673,25 @@ func TestKnowledgeCallContinuesWhenOneBindingIsUnavailable(t *testing.T) {
 	if len(bindings) != 2 || bindings[0].KnowledgeBaseID != "kb-unavailable" || bindings[0].ErrorCode != "not_found" || bindings[1].KnowledgeBaseID != "kb-ready" {
 		t.Fatalf("knowledge bindings = %#v", bindings)
 	}
+	scoped := ToolCallRequest{
+		Identity: AgentIdentity{UserID: "agent-1", AgentID: "agent-1"}, ExposedName: capability.ExposedName,
+		Arguments: JSONMap{"query": "policy"}, EndpointUpstreamServerID: KnowledgeAdapterServerID,
+		RequestHeaders: JSONMap{KnowledgeBaseHeader: "kb-ready"},
+	}
+	if _, err := service.CallTool(ctx, scoped); err != nil {
+		t.Fatal(err)
+	}
+	if got := upstream.lastCall.KnowledgeBindings; len(got) != 1 || got[0].KnowledgeBaseID != "kb-ready" {
+		t.Fatalf("selected knowledge bindings = %#v", got)
+	}
+	scoped.RequestHeaders[KnowledgeBaseHeader] = "kb-unauthorized"
+	if _, err := service.CallTool(ctx, scoped); !errors.Is(err, errNoMatchingKnowledgeScope) {
+		t.Fatalf("unauthorized selection returned %v", err)
+	}
+	scoped.RequestHeaders[KnowledgeBaseHeader] = []string{"kb-ready", "kb-unavailable"}
+	if _, err := service.CallTool(ctx, scoped); err == nil || err.Error() != DecisionInvalidKnowledgeScope {
+		t.Fatalf("ambiguous selection returned %v", err)
+	}
 }
 
 func TestKnowledgeCallTreatsMCPErrorResultAsProviderFailure(t *testing.T) {
@@ -734,12 +753,17 @@ func TestKnowledgeConfirmationEncryptsQueryAndRedactsStoredResult(t *testing.T) 
 	upstream := &recordingUpstreamClient{result: UpstreamCallResult{StructuredContent: JSONMap{"chunks": []any{map[string]any{"text": "secret chunk", "document_name": "guide.md", "source_id": "source-1"}}}}}
 	service := newTestService(Config{
 		Store: store, UpstreamClient: upstream, TokenCipher: NewStaticTokenCipherForTest([]byte("0123456789abcdef0123456789abcdef")),
-		KnowledgeMCPAccessResolver: fixedKnowledgeMCPAccess("kb-1"),
-		KnowledgeResolver: knowledgeResolverFunc(func(context.Context, string) (KnowledgeBinding, error) {
-			return KnowledgeBinding{ProviderType: "bailian", ExternalKnowledgeBaseID: "provider-kb"}, nil
+		KnowledgeMCPAccessResolver: fixedKnowledgeMCPAccess("kb-1", "kb-2"),
+		KnowledgeResolver: knowledgeResolverFunc(func(_ context.Context, id string) (KnowledgeBinding, error) {
+			return KnowledgeBinding{KnowledgeBaseID: id, ProviderType: "bailian", ExternalKnowledgeBaseID: "provider-kb"}, nil
 		}),
 	})
-	result, err := service.CallTool(ctx, ToolCallRequest{Identity: AgentIdentity{UserID: "agent-1", AgentID: "agent-1", TokenID: "token-knowledge"}, ExposedName: capability.ExposedName, Arguments: JSONMap{"query": "private policy"}, BearerToken: "knowledge-token"})
+	request := ToolCallRequest{
+		Identity:    AgentIdentity{UserID: "agent-1", AgentID: "agent-1", TokenID: "token-knowledge"},
+		ExposedName: capability.ExposedName, Arguments: JSONMap{"query": "private policy"}, BearerToken: "knowledge-token",
+		EndpointUpstreamServerID: KnowledgeAdapterServerID, RequestHeaders: JSONMap{KnowledgeBaseHeader: "kb-2"},
+	}
+	result, err := service.CallTool(ctx, request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -757,12 +781,21 @@ func TestKnowledgeConfirmationEncryptsQueryAndRedactsStoredResult(t *testing.T) 
 			t.Fatalf("gate summary leaked query: %#v", gate.GateSummary)
 		}
 	}
+	if err := service.validateConfirmationRetry(ctx, gate, ConfirmationRetryRequest{
+		Identity: request.Identity, ExposedName: request.ExposedName, Arguments: request.Arguments, BearerToken: request.BearerToken,
+		EndpointUpstreamServerID: request.EndpointUpstreamServerID, RequestHeaders: JSONMap{KnowledgeBaseHeader: "kb-1"},
+	}); err == nil {
+		t.Fatal("confirmation accepted a different library")
+	}
 	completed, err := service.AcceptConfirmation(ctx, gate.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if upstream.lastCall.Arguments["query"] != "private policy" {
 		t.Fatalf("upstream arguments = %#v", upstream.lastCall.Arguments)
+	}
+	if got := upstream.lastCall.KnowledgeBindings; len(got) != 1 || got[0].KnowledgeBaseID != "kb-2" {
+		t.Fatalf("confirmation knowledge bindings = %#v", got)
 	}
 	if completed.ResponseBody["result_count"] != 1 || completed.ResponseBody["chunks"] != nil {
 		t.Fatalf("stored gate response = %#v", completed.ResponseBody)

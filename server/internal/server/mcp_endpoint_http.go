@@ -79,7 +79,19 @@ func mountMCPEndpoints(router *gin.Engine, opts Options) {
 		serve(c, serverID, "/mcp/servers/"+serverID)
 	})
 	router.Any("/mcp/knowledge", func(c *gin.Context) {
-		serve(c, mcpgateway.KnowledgeAdapterServerID, "/mcp/knowledge")
+		if !activeUpstreamServer(c.Request, opts.ProxyGateway, mcpgateway.KnowledgeAdapterServerID) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		if opts.MCPAuth.Enabled {
+			c.Header("X-Knowledge-Scope", "1")
+		}
+		if opts.MCPAuth.Enabled && c.Request.Method == http.MethodOptions {
+			c.Header("Cache-Control", "no-store")
+			c.Status(http.StatusNoContent)
+			return
+		}
+		registry.handler("/mcp/knowledge", mcpgateway.KnowledgeAdapterServerID).ServeHTTP(c.Writer, c.Request)
 	})
 
 	if !opts.MCPAuth.Enabled {

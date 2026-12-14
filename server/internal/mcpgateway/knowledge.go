@@ -2,6 +2,8 @@ package mcpgateway
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
 
 	"github.com/krillinai/Clawee/server/internal/knowledge"
@@ -11,7 +13,41 @@ const (
 	KnowledgeAdapterServerID    = knowledge.AdapterServerID
 	KnowledgeSearchUpstreamName = knowledge.SearchUpstreamName
 	KnowledgeSearchExposedName  = "knowledge.search"
+	KnowledgeBaseHeader         = "X-Knowledge-Base-ID"
 )
+
+func requestedKnowledgeBase(endpoint string, headers JSONMap) (string, error) {
+	if endpoint != KnowledgeAdapterServerID {
+		return "", nil
+	}
+	var id string
+	for key, value := range headers {
+		if !strings.EqualFold(key, KnowledgeBaseHeader) {
+			continue
+		}
+		text, ok := value.(string)
+		if !ok || id != "" || text == "" || len(text) > 1024 || strings.TrimSpace(text) != text ||
+			strings.ContainsAny(text, ",\r\n") {
+			return "", errors.New(DecisionInvalidKnowledgeScope)
+		}
+		id = text
+	}
+	return id, nil
+}
+
+func restrictKnowledgeBaseIDs(endpoint string, headers JSONMap, authorized []string) ([]string, error) {
+	id, err := requestedKnowledgeBase(endpoint, headers)
+	if err != nil {
+		return nil, err
+	}
+	if id == "" {
+		return authorized, nil
+	}
+	if !slices.Contains(authorized, id) {
+		return nil, errNoMatchingKnowledgeScope
+	}
+	return []string{id}, nil
+}
 
 type KnowledgeBinding = knowledge.Binding
 

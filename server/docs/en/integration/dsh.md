@@ -8,6 +8,12 @@ The updated DeepSeek Harness (DSH) sign-in plugin keeps browser authorization an
 - The exchange returns the account, the bound DSH Agent ID in `data.agent.agent_id`, the Agent session JWT, and its expiration. The plugin uses `GET /api/v1/auth/me` for account details, `POST /api/v1/auth/session/renew` to renew, and `POST /api/v1/auth/logout` to sign out. Each DSH installation has its own session.
 - The Host obtains the account model key via `POST /api/v1/app/model-configuration` and calls the existing `/v1/*` model API. Agent Activity uses the same sign-in session with `/api/v1/app/activity/*`. Session revocation applies to an installation and key rotation applies to the account.
 
+## Knowledge bases
+
+The Agent session authenticates `GET /api/v1/app/knowledge-bases` and `GET /api/v1/app/knowledge-bases/documents?knowledge_base_id=…` for browsing. To install MCP, the Host obtains the account token with `POST /api/v1/app/mcp/token/reveal`.
+
+When knowledge MCP is enabled, `OPTIONS /mcp/knowledge` returns `204` with `X-Knowledge-Scope: 1`. The client sends `X-Knowledge-Base-ID` on this MCP connection to specify the search scope. The Gateway checks that library's `mcp` permission on each search, including execution after confirmation. Calls that omit the header use the account's existing search scope.
+
 ## Legacy installation credentials
 
 Older DeepSeek Harness (DSH) plugins use the original callback and a DSH installation credential to access managed models, account details, and Agent Activity. Each approved exchange creates an independent installation credential.

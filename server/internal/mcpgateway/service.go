@@ -116,6 +116,7 @@ type ConfirmationRetryRequest struct {
 	BearerToken              string
 	InboundSession           string
 	EndpointUpstreamServerID string
+	RequestHeaders           JSONMap
 	Action                   string
 	Reason                   string
 	ProgressToken            any
@@ -896,6 +897,16 @@ func (s *Service) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRe
 			saveProxyAudit(s, started, &audit)
 			return ToolCallResult{}, scopeErr
 		}
+		knowledgeBaseIDs, scopeErr = restrictKnowledgeBaseIDs(req.EndpointUpstreamServerID, req.RequestHeaders, knowledgeBaseIDs)
+		if scopeErr != nil {
+			audit.Decision = DecisionInvalidKnowledgeScope
+			if errors.Is(scopeErr, errNoMatchingKnowledgeScope) {
+				audit.Decision = DecisionNoMatchingKnowledgeScope
+			}
+			audit.DecisionReason = scopeErr.Error()
+			saveProxyAudit(s, started, &audit)
+			return ToolCallResult{}, scopeErr
+		}
 		if len(knowledgeBaseIDs) == 0 {
 			audit.Decision = DecisionNoMatchingKnowledgeScope
 			audit.DecisionReason = DecisionNoMatchingKnowledgeScope
@@ -1330,6 +1341,13 @@ func (s *Service) CheckGateResultAccess(ctx context.Context, identity AgentIdent
 func (s *Service) validateConfirmationRetry(ctx context.Context, gate GateRequest, req ConfirmationRetryRequest) error {
 	if gate.Type != GateTypeUserConfirmation {
 		return errors.New("mcp gate is not a user confirmation")
+	}
+	if isKnowledgeSearchGate(gate) {
+		original, originalErr := requestedKnowledgeBase(gate.EndpointUpstreamServerID, gate.RequestHeaders)
+		selected, selectedErr := requestedKnowledgeBase(req.EndpointUpstreamServerID, req.RequestHeaders)
+		if originalErr != nil || selectedErr != nil || original != selected {
+			return errors.New("mcp confirmation retry does not match the original knowledge base")
+		}
 	}
 	agent, err := s.store.GetAgent(ctx, req.Identity.AgentID)
 	if err != nil {
@@ -1919,6 +1937,10 @@ func knowledgeIDsFromAuditOrAccount(ctx context.Context, s *Service, req ToolExe
 		return nil, errors.New(DecisionInvalidKnowledgeScope)
 	}
 	ids, err := s.resolveMCPKnowledgeBaseIDs(ctx, req.Request.Identity.UserID)
+	if err != nil {
+		return nil, err
+	}
+	ids, err = restrictKnowledgeBaseIDs(req.Request.EndpointUpstreamServerID, req.Request.RequestHeaders, ids)
 	if err != nil {
 		return nil, err
 	}

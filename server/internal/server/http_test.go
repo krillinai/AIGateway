@@ -54,6 +54,26 @@ func (t staticBearerTransport) RoundTrip(req *http.Request) (*http.Response, err
 
 type fakeAdminUpstreamClient struct{}
 
+type knowledgeEndpointUpstream struct{ fakeAdminUpstreamClient }
+
+func (knowledgeEndpointUpstream) CallTool(_ context.Context, req mcpgateway.UpstreamCallRequest) (mcpgateway.UpstreamCallResult, error) {
+	sources := make([]any, 0, len(req.KnowledgeBindings))
+	for _, binding := range req.KnowledgeBindings {
+		sources = append(sources, map[string]any{"knowledge_base_id": binding.KnowledgeBaseID})
+	}
+	return mcpgateway.UpstreamCallResult{StructuredContent: mcpgateway.JSONMap{"chunks": sources}}, nil
+}
+
+type endpointKnowledgeAccess struct{ allowed []string }
+
+func (s *endpointKnowledgeAccess) ResolveMCPKnowledgeBaseIDs(context.Context, string) ([]string, error) {
+	return s.allowed, nil
+}
+
+func (s *endpointKnowledgeAccess) ResolveKnowledgeBinding(_ context.Context, id string) (mcpgateway.KnowledgeBinding, error) {
+	return mcpgateway.KnowledgeBinding{KnowledgeBaseID: id, ProviderType: "bailian", ExternalKnowledgeBaseID: id}, nil
+}
+
 func (fakeAdminUpstreamClient) ListTools(ctx context.Context, server mcpgateway.UpstreamServer, bearerToken string) ([]mcpgateway.UpstreamTool, error) {
 	return []mcpgateway.UpstreamTool{{Name: "customer.search", InputSchema: mcpgateway.JSONMap{"type": "object"}}}, nil
 }
@@ -2211,10 +2231,14 @@ func TestUpstreamMCPEndpointsAndKnowledgeAlias(t *testing.T) {
 	mcpAuth.PublicBaseURL = "https://gateway.example.com"
 	mcpAuth.Resource = "https://gateway.example.com/mcp"
 	mcpAuth.ResourceMetadataURL = "https://gateway.example.com/.well-known/oauth-protected-resource/mcp"
+	knowledgeAccess := &endpointKnowledgeAccess{allowed: []string{"kb-a", "kb-b"}}
 	router := server.NewRouter(server.Options{
 		AccountService: accountSvc,
-		ProxyGateway:   configureTestIdentityResolvers(mcpgateway.NewService(mcpgateway.Config{Store: store})),
-		MCPAuth:        mcpAuth,
+		ProxyGateway: configureTestIdentityResolvers(mcpgateway.NewService(mcpgateway.Config{
+			Store: store, UpstreamClient: knowledgeEndpointUpstream{},
+			KnowledgeMCPAccessResolver: knowledgeAccess, KnowledgeResolver: knowledgeAccess,
+		})),
+		MCPAuth: mcpAuth,
 	})
 	httpServer := httptest.NewServer(router)
 	defer httpServer.Close()
@@ -2269,6 +2293,44 @@ func TestUpstreamMCPEndpointsAndKnowledgeAlias(t *testing.T) {
 	assertProtocol("/mcp")
 	assertTools("/mcp/servers/crm-main", []string{"customer.search"})
 	assertTools("/mcp/knowledge", []string{"search"})
+	scopeRequest := httptest.NewRequest(http.MethodOptions, "/mcp/knowledge", nil)
+	scopeResponse := httptest.NewRecorder()
+	router.ServeHTTP(scopeResponse, scopeRequest)
+	if scopeResponse.Code != http.StatusNoContent || scopeResponse.Header().Get("X-Knowledge-Scope") != "1" {
+		t.Fatalf("knowledge scope discovery status=%d header=%q", scopeResponse.Code, scopeResponse.Header().Get("X-Knowledge-Scope"))
+	}
+	search := func(selected string, want []string) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "/mcp/knowledge", strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"guide"}}}`))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("Authorization", "Bearer agent-token")
+		request.Header.Set("X-Claw-Agent-ID", "agent-1")
+		if selected != "" {
+			request.Header.Set(mcpgateway.KnowledgeBaseHeader, selected)
+		}
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		body := recorder.Body.String()
+		if recorder.Code != http.StatusOK || recorder.Header().Get("X-Knowledge-Scope") != "1" {
+			t.Fatalf("knowledge search status=%d body=%s", recorder.Code, body)
+		}
+		for _, id := range want {
+			if !strings.Contains(body, id) {
+				t.Fatalf("selected %s missing %s in %s", selected, id, body)
+			}
+		}
+		if selected != "" && selected != "kb-b" && strings.Contains(body, "kb-b") ||
+			selected != "" && selected != "kb-a" && strings.Contains(body, "kb-a") {
+			t.Fatalf("search escaped selection %s: %s", selected, body)
+		}
+	}
+	search("", []string{"kb-a", "kb-b"})
+	search("kb-a", []string{"kb-a"})
+	search("kb-b", []string{"kb-b"})
+	knowledgeAccess.allowed = []string{"kb-a"}
+	search("kb-b", []string{"no_matching_knowledge_scope"})
 	req := httptest.NewRequest(http.MethodPost, "/mcp/servers/crm-main", nil)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)

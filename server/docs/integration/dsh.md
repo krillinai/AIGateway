@@ -8,6 +8,12 @@
 - 兑换返回账号、绑定的 DSH Agent（`data.agent.agent_id`）、Agent 会话 JWT 和到期时间。插件通过 `GET /api/v1/auth/me` 读账号、`POST /api/v1/auth/session/renew` 续期、`POST /api/v1/auth/logout` 退出。同一账号下的 DSH 安装各自拥有独立会话。
 - Host 通过 `POST /api/v1/app/model-configuration` 自动取得账号级模型密钥，调用现有 `/v1/*` 接口。Agent 动态使用同一登录会话和已有 `/api/v1/app/activity/*` 接口。登录会话按安装撤销，账号级密钥按账号轮换。
 
+## 知识库
+
+文件列表使用 Agent 会话访问 `GET /api/v1/app/knowledge-bases` 和 `GET /api/v1/app/knowledge-bases/documents?knowledge_base_id=…`。安装 MCP 时，Host 通过 `POST /api/v1/app/mcp/token/reveal` 获取账号级 Token。
+
+启用知识库 MCP 的 Gateway 在 `OPTIONS /mcp/knowledge` 返回 `204` 和 `X-Knowledge-Scope: 1`。客户端在该 MCP 连接上发送 `X-Knowledge-Base-ID` 指定检索库。Gateway 每次检索都核对该库的 `mcp` 权限，包括确认后重新执行的请求。省略请求头的调用使用账号已有的检索范围。
+
 ## 旧版安装凭据
 
 旧版 DeepSeek Harness（DSH）插件沿用原回调和 DSH 安装凭据访问托管模型、账号资料及 Agent 动态。每次批准和兑换生成独立的安装凭据。

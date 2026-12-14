@@ -287,6 +287,7 @@ func resolveMultiRoundTripConfirmation(ctx context.Context, proxy *mcpgateway.Se
 		BearerToken:              bearerToken(req.Extra.Header),
 		InboundSession:           req.Session.ID(),
 		EndpointUpstreamServerID: upstreamServerID,
+		RequestHeaders:           headersToJSONMap(req.Extra.Header),
 		Action:                   action,
 		Reason:                   reason,
 		ProgressToken:            req.Params.GetProgressToken(),
