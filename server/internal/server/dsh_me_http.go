@@ -7,6 +7,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/image/draw"
@@ -16,7 +17,6 @@ import (
 
 const (
 	dshAvatarSide      = 96
-	dshAvatarMaxBytes  = 96 << 10
 	dshAvatarMaxSide   = 4096
 	dshAvatarMaxPixels = 4 << 20
 )
@@ -50,12 +50,16 @@ func readDSHAvatar(ctx context.Context, service *accounts.Service, userID string
 	if err != nil {
 		return nil
 	}
-	return makeDSHAvatarThumbnail(avatar.Data)
+	return makeDSHAvatarThumbnail(avatar)
 }
 
-func makeDSHAvatarThumbnail(data []byte) *dshAvatarThumbnail {
+func makeDSHAvatarThumbnail(avatar accounts.AccountAvatar) *dshAvatarThumbnail {
+	data := avatar.Data
 	if len(data) == 0 || len(data) > maxAccountAvatarBytes {
 		return nil
+	}
+	if avatar.Source == accounts.AvatarSourceGenerated && strings.EqualFold(strings.TrimSpace(avatar.ContentType), "image/svg+xml") {
+		return &dshAvatarThumbnail{ContentType: "image/svg+xml", Data: data}
 	}
 	contentType := http.DetectContentType(data)
 	if contentType != "image/jpeg" && contentType != "image/png" {
@@ -86,7 +90,7 @@ func makeDSHAvatarThumbnail(data []byte) *dshAvatarThumbnail {
 	} else {
 		err = png.Encode(&out, thumbnail)
 	}
-	if err != nil || out.Len() > dshAvatarMaxBytes {
+	if err != nil {
 		return nil
 	}
 	return &dshAvatarThumbnail{ContentType: contentType, Data: out.Bytes()}

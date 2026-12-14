@@ -30,7 +30,7 @@ DeepSeek Harness（DSH）通过浏览器授权访问 AI Gateway 托管模型和�
    {"data":{"user_id":"usr_example","name":"Example","avatar":null}}
    ```
 
-   有可用头像时，`avatar` 为 `{"content_type":"image/png","data_base64":"<base64>"}`，其中 `content_type` 为 `image/jpeg` 或 `image/png`。缩略图保持原始宽高比，不放大，最长边不超过 96 像素，Base64 解码后不超过 96 KiB。头像缺失、不可用或无法安全解码（包括默认 SVG 头像）时，仍返回账户资料，`avatar` 为 `null`。无效、已撤销、过期凭据或非活跃账户返回 `401`，并带 `X-AI-Gateway-Auth-Status: rejected`；认证服务故障返回 `503`，不带此标记。此接口不产生模型审计记录。
+   有可用头像时，`avatar` 为 `{"content_type":"image/png","data_base64":"<base64>"}`，其中 `content_type` 为 `image/jpeg`、`image/png` 或默认头像使用的 `image/svg+xml`。PNG/JPEG 缩略图保持原始宽高比，不放大，最长边不超过 96 像素；头像不会因为 96 KiB 的额外限制被丢弃。头像缺失、不可用或无法安全解码时，仍返回账户资料，`avatar` 为 `null`。无效、已撤销、过期凭据或非活跃账户返回 `401`，并带 `X-AI-Gateway-Auth-Status: rejected`；认证服务故障返回 `503`，不带此标记。此接口不产生模型审计记录。
 
 ## 运行与安全边界
 

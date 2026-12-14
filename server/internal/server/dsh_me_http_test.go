@@ -178,7 +178,7 @@ func TestDSHMeProfileAndAvatar(t *testing.T) {
 	}{
 		{name: "scaled png", mime: "image/png", data: pngData, width: 96, height: 48},
 		{name: "jpeg", mime: "image/jpeg", data: jpegData, width: 49, height: 12},
-		{name: "generated SVG"},
+		{name: "generated SVG", mime: "image/svg+xml", width: 96, height: 96},
 		{name: "avatar store unavailable", failRead: true},
 		{name: "invalid jpg", mime: "image/jpeg", data: []byte("not an image")},
 		{name: "truncated png", mime: "image/png", data: pngData[:33]},
@@ -234,8 +234,14 @@ func TestDSHMeProfileAndAvatar(t *testing.T) {
 				t.Fatalf("incorrect avatar properties: %s", rawAvatar)
 			}
 			data, err := base64.StdEncoding.DecodeString(avatar["data_base64"])
-			if err != nil || len(data) > 96<<10 {
+			if err != nil || len(data) > maxAccountAvatarBytes {
 				t.Fatalf("incorrect base64 payload: err=%v size=%d", err, len(data))
+			}
+			if tc.mime == "image/svg+xml" {
+				if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("<svg")) {
+					t.Fatalf("incorrect SVG avatar: %q", data)
+				}
+				return
 			}
 			config, format, err := image.DecodeConfig(bytes.NewReader(data))
 			if err != nil || "image/"+format != tc.mime || config.Width != tc.width || config.Height != tc.height {

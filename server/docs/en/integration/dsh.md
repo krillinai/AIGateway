@@ -30,7 +30,7 @@ DeepSeek Harness (DSH) can authorize access to AI Gateway’s managed models and
    {"data":{"user_id":"usr_example","name":"Example","avatar":null}}
    ```
 
-   When an avatar is available, `avatar` is `{"content_type":"image/png","data_base64":"<base64>"}`, with `content_type` set to `image/jpeg` or `image/png`. The thumbnail preserves the aspect ratio, does not upscale, has a longest side of at most 96 pixels, and is at most 96 KiB after Base64 decoding. If the avatar is missing, unavailable, or cannot be safely decoded (including the default SVG avatar), the profile still succeeds with `avatar: null`. Invalid, revoked, or expired credentials and inactive accounts receive `401` with `X-AI-Gateway-Auth-Status: rejected`. Authentication service failures receive `503` without that marker. This endpoint does not create model audit records.
+   When an avatar is available, `avatar` is `{"content_type":"image/png","data_base64":"<base64>"}`, with `content_type` set to `image/jpeg`, `image/png`, or `image/svg+xml` for the generated default avatar. PNG/JPEG thumbnails preserve the aspect ratio, do not upscale, and have a longest side of at most 96 pixels. Avatars are not discarded because of an additional 96 KiB limit. If the avatar is missing, unavailable, or cannot be safely decoded, the profile still succeeds with `avatar: null`. Invalid, revoked, or expired credentials and inactive accounts receive `401` with `X-AI-Gateway-Auth-Status: rejected`. Authentication service failures receive `503` without that marker. This endpoint does not create model audit records.
 
 ## Operation and Security Boundaries
 

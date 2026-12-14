@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -291,16 +292,23 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 	dshExpectStatus(t, profile, 200)
 	var profileResponse struct {
 		Data struct {
-			UserID string          `json:"user_id"`
-			Name   string          `json:"name"`
-			Avatar json.RawMessage `json:"avatar"`
+			UserID string `json:"user_id"`
+			Name   string `json:"name"`
+			Avatar struct {
+				ContentType string `json:"content_type"`
+				Data        []byte `json:"data_base64"`
+			} `json:"avatar"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(profile.Body.Bytes(), &profileResponse); err != nil {
 		t.Fatal(err)
 	}
-	if profileResponse.Data.UserID != reg.Account.UserID || profileResponse.Data.Name != reg.Account.Name || string(profileResponse.Data.Avatar) != "null" || profile.Header().Get("Cache-Control") != "private, no-store" {
+	if profileResponse.Data.UserID != reg.Account.UserID || profileResponse.Data.Name != reg.Account.Name || profile.Header().Get("Cache-Control") != "private, no-store" {
 		t.Fatal("installation credential did not return the expected private account profile")
+	}
+	defaultAvatar := accounts.GeneratedAvatar(reg.Account)
+	if avatar := profileResponse.Data.Avatar; avatar.ContentType != defaultAvatar.ContentType || !bytes.Equal(avatar.Data, defaultAvatar.Data) {
+		t.Fatal("installation credential did not return the account's generated avatar")
 	}
 	fake := dshRequest(router, "GET", "/v1/models", "", "", "dsh_v1_"+dshState)
 	dshExpectStatus(t, fake, 401)
