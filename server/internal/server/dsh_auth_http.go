@@ -69,7 +69,7 @@ func mountDSHRoutes(api *gin.RouterGroup, opts Options) {
 	if !dshAuthEnabled(opts) {
 		return
 	}
-	group := api.Group("/dsh", dshRateLimit(opts.FeedbackTrustedProxies, "private, no-store"), requireDSHAccount(opts))
+	group := api.Group("/dsh", dshRateLimit(opts.FeedbackTrustedProxies, "private, no-store"), requireDSHAccount(opts, dshAccountContextKey))
 	group.GET("/me", handleDSHMe(opts.AccountService))
 	if opts.OfficeDashboardAPI != nil {
 		runtime := opts.OfficeDashboardAPI.DSHRuntimeHandler()
@@ -82,7 +82,7 @@ func mountDSHRoutes(api *gin.RouterGroup, opts Options) {
 	}
 }
 
-func requireDSHAccount(opts Options) gin.HandlerFunc {
+func requireDSHAccount(opts Options, contextKey string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		account, err := authenticateDSHAccount(c.Request, opts)
 		if errors.Is(err, dshauth.ErrNotFound) {
@@ -95,7 +95,7 @@ func requireDSHAccount(opts Options) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"code": "dsh_auth_unavailable", "message": "DSH 认证服务暂不可用"}})
 			return
 		}
-		c.Set(dshAccountContextKey, account)
+		c.Set(contextKey, account)
 		c.Next()
 	}
 }

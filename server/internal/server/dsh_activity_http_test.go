@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/krillinai/Clawee/server/internal/activity"
 	"github.com/krillinai/Clawee/server/internal/dataaccess"
 	"github.com/krillinai/Clawee/server/internal/office/dashboard"
 	"github.com/krillinai/Clawee/server/internal/office/httpapi"
@@ -15,7 +16,89 @@ import (
 
 type dshActivityReader struct {
 	httpapi.DashboardReader
-	snapshot dashboard.OfficeSnapshot
+	httpapi.UserDashboardReader
+	snapshot     dashboard.OfficeSnapshot
+	detailUserID string
+}
+
+func (r *dshActivityReader) UserAgentDetailWithOptions(_ context.Context, userID, collectorID, agentID string, now time.Time, _ dashboard.AgentDetailOptions) (dashboard.AgentDetail, error) {
+	r.detailUserID = userID
+	if userID != dshMeUserID || collectorID != "source" || agentID != "agent" {
+		return dashboard.AgentDetail{}, httpapi.ErrNotFound
+	}
+	return dashboard.AgentDetail{
+		SchemaVersion: dashboard.SchemaVersion, ServerTime: now,
+		Agent: dashboard.AgentListItem{CollectorID: collectorID, AgentID: agentID},
+		Turns: []dashboard.TurnItem{{TurnID: "turn", UserPrompt: "own prompt"}},
+	}, nil
+}
+
+func TestDSHCredentialCanUseOnlySharedActivityReads(t *testing.T) {
+	opts, _, credentials, _ := newDSHMeTest(t)
+	opts.DataAccessService = dataaccess.NewService(dataaccess.NewMemoryStore())
+	reader := &dshActivityReader{snapshot: dashboard.OfficeSnapshot{
+		Agents: []dashboard.AgentListItem{{
+			CollectorID: "source", AgentID: "agent", Status: "working",
+			CurrentTurn: &dashboard.TurnItem{Title: "current task", UserPrompt: "unlisted prompt", Status: "working"},
+		}},
+	}}
+	opts.OfficeDashboardAPI = httpapi.NewDashboardAPI(reader, nil, nil)
+	opts.OfficeUserDashboardAPI = opts.OfficeDashboardAPI.UserHandler(nil, reader)
+	var err error
+	opts.ActivityService, err = activity.NewService(&activityHTTPSnapshotClient{}, activityHTTPStore{}, activityHTTPStore{}, "Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := NewRouter(opts)
+	const activityPath = "/api/v1/app/activity/"
+	request := func(path string) (int, string, string) {
+		got := serveDSHMeTestRequest(router, dshMeTestRequest(path, "Bearer "+dshMeToken))
+		return got.Code, got.Body.String(), got.Header().Get(dshAuthStatusHeader)
+	}
+	paths := map[string]string{
+		"runtime":             "current task",
+		"statistics?range=7d": `"range":"7d"`,
+		"detail?collector_id=source&agent_id=agent":                  "own prompt",
+		"agent-usage?collector_id=source&agent_id=agent&range=today": `"turn_count":123`,
+	}
+	for path := range paths {
+		code, _, marker := request(activityPath + path)
+		if code != 403 || marker != "" {
+			t.Fatalf("%s before grant: status=%d rejected=%q", path, code, marker)
+		}
+	}
+	grant := dataaccess.SetInput{UserID: dshMeUserID, ResourceType: dataaccess.ResourceDataView,
+		ResourceID: dataaccess.ViewAgentActivity, Actions: []string{dataaccess.ActionRead}, CreatedBy: "admin"}
+	if _, err := opts.DataAccessService.Create(context.Background(), grant); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range paths {
+		code, body, _ := request(activityPath + path)
+		if code != 200 || !strings.Contains(body, want) || strings.Contains(body, "unlisted prompt") {
+			t.Fatalf("%s with grant: status=%d body=%s", path, code, body)
+		}
+	}
+	if reader.detailUserID != dshMeUserID {
+		t.Fatalf("detail must receive the installation account, got %q", reader.detailUserID)
+	}
+	if code, _, _ := request(activityPath + "detail?collector_id=other&agent_id=agent"); code != 404 {
+		t.Fatalf("other collector detail: status=%d", code)
+	}
+	for _, path := range []string{"/api/v1/app/data-views", activityPath + "overview", activityPath + "agents"} {
+		if code, _, marker := request(path); code != 401 || marker != "" {
+			t.Fatalf("DSH credential accepted outside activity allowlist: %s status=%d rejected=%q", path, code, marker)
+		}
+	}
+	if err := opts.DataAccessService.Remove(context.Background(), dshMeUserID, grant.ResourceType, grant.ResourceID); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := request(activityPath + "runtime"); code != 403 {
+		t.Fatalf("runtime after grant removal: status=%d", code)
+	}
+	credentials.credential.Revoked = true
+	if code, _, marker := request(activityPath + "runtime"); code != 401 || marker != "rejected" {
+		t.Fatalf("runtime after credential revocation: status=%d rejected=%q", code, marker)
+	}
 }
 
 func (r *dshActivityReader) OfficeSnapshot(context.Context, time.Time) (dashboard.OfficeSnapshot, error) {

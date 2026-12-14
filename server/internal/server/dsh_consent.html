@@ -192,16 +192,16 @@
     <section class="card" aria-labelledby="consent-title">
       <header class="card-header">
         <h1 class="card-title" id="consent-title">授权 <span lang="en">DeepSeek Harness</span></h1>
-        <p class="card-description">本机应用请求使用你的 AI Gateway 账号调用模型、读取账号资料及查看已获准的 Agent 运行状态。</p>
+        <p class="card-description">本机应用请求使用你的 AI Gateway 账号调用模型、读取账号资料及查看已获准的 Agent 动态。</p>
       </header>
 
       <div class="card-content">
         <dl class="details">
           <div><dt>当前账号</dt><dd>{{.Name}}</dd></div>
-          <div><dt>允许访问</dt><dd>模型调用、账号资料（账号 ID、名称和头像）、账号有权查看的 Agent 运行状态</dd></div>
+          <div><dt>允许访问</dt><dd>模型调用、账号资料（账号 ID、名称和头像）、账号有权查看的 Agent 运行状态、用量和会话详情</dd></div>
           <div><dt>有效期</dt><dd><span class="badge">{{.DurationDays}} 天</span></dd></div>
         </dl>
-        <p class="scope-description">模型调用遵循此账号的模型路由和审计策略。此授权不能访问管理台、用户端 API 或 MCP。</p>
+        <p class="scope-description">模型调用遵循此账号的模型路由和审计策略。Agent 动态按当前账号的数据视图权限和采集来源归属开放。</p>
 
         <aside class="alert" aria-labelledby="callback-title">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

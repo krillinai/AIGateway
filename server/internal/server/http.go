@@ -261,7 +261,7 @@ func NewRouter(opts Options) http.Handler {
 	mountOfficePublicRoutes(router, opts)
 
 	if opts.AccountService != nil {
-		appAPI.Use(requireJWT(opts.AccountService, accounts.AudienceFrontend, cookieName))
+		appAPI.Use(requireAppAccount(opts, cookieName))
 		appAPI.Use(requireClaweeAgentBinding(opts.AccountService, opts.ProxyGateway))
 		adminAPI.Use(requireJWT(opts.AccountService, accounts.AudienceAdmin, adminCookieName))
 	}

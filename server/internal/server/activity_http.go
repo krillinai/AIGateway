@@ -9,9 +9,30 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
+	"github.com/krillinai/Clawee/server/internal/accounts"
 	"github.com/krillinai/Clawee/server/internal/activity"
 	"github.com/krillinai/Clawee/server/internal/dataaccess"
 )
+
+func requireAppAccount(opts Options, cookieName string) gin.HandlerFunc {
+	session := requireJWT(opts.AccountService, accounts.AudienceFrontend, cookieName)
+	if !dshAuthEnabled(opts) {
+		return session
+	}
+	installation := requireDSHAccount(opts, accountContextKey)
+	return func(c *gin.Context) {
+		if c.Request.Method == http.MethodGet && strings.HasPrefix(bearerToken(c.Request), dshTokenPrefix) {
+			switch c.FullPath() {
+			case "/api/v1/app/activity/runtime", "/api/v1/app/activity/statistics",
+				"/api/v1/app/activity/detail", "/api/v1/app/activity/agent-usage":
+				c.Header("Cache-Control", "private, no-store")
+				installation(c)
+				return
+			}
+		}
+		session(c)
+	}
+}
 
 func mountActivityRoutes(app *gin.RouterGroup, opts Options) {
 	if opts.DataAccessService == nil {

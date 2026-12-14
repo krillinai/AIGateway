@@ -22,7 +22,7 @@ DeepSeek Harness（DSH）通过浏览器授权访问 AI Gateway 托管模型和�
    {"data":{"access_token":"<opaque-token>","token_type":"Bearer","expires_at":"2026-12-20T12:00:00Z","account":{"user_id":"usr_example","name":"Example"}}}
    ```
 
-5. **调用及撤销**：使用 `Authorization: Bearer <access_token>` 访问 `GET /v1/models`、`POST /v1/chat/completions` 和 `POST /v1/responses`。Gateway 复用账户状态检查、模型组路由与模型审计；审计记录的密钥 ID 归属该安装凭据，而不是账户密钥。凭据 30 天失效，不提供刷新，仅能通过重新授权换领。`POST /api/v1/auth/dsh/revoke` 使用同一个 Bearer，返回 `204`（已撤销或找不到也返回 `204`）；不读取登录 Cookie。过期／已撤销的已知模型凭据会按现有策略返回 `403 api_key_inactive`。模型端点只在 Gateway 自身拒绝 DSH 凭据时返回 `X-AI-Gateway-Auth-Status: rejected`；上游响应中的同名头不会转发。凭据不能用于 MCP、管理端、用户端或会话接口。
+5. **调用及撤销**：使用 `Authorization: Bearer <access_token>` 访问 `GET /v1/models`、`POST /v1/chat/completions` 和 `POST /v1/responses`。Gateway 复用账户状态检查、模型组路由与模型审计；审计记录的密钥 ID 归属该安装凭据，而不是账户密钥。凭据 30 天失效，不提供刷新，仅能通过重新授权换领。`POST /api/v1/auth/dsh/revoke` 使用同一个 Bearer，返回 `204`（已撤销或找不到也返回 `204`）；不读取登录 Cookie。过期／已撤销的已知模型凭据会按现有策略返回 `403 api_key_inactive`。模型端点只在 Gateway 自身拒绝 DSH 凭据时返回 `X-AI-Gateway-Auth-Status: rejected`；上游响应中的同名头不会转发。安装凭据的访问范围为本文列出的模型、账号资料和 Agent 动态接口。
 
 6. **读取当前账户**：使用同一个 `Authorization: Bearer <access_token>` 调用 `GET /api/v1/dsh/me`。仅接受 `dsh_v1_` 安装凭据，不读取 Cookie，也不接受账户密钥或查询参数中的凭据。成功返回 `200`，响应带 `Cache-Control: private, no-store`：
 
@@ -32,7 +32,14 @@ DeepSeek Harness（DSH）通过浏览器授权访问 AI Gateway 托管模型和�
 
    有可用头像时，`avatar` 为 `{"content_type":"image/png","data_base64":"<base64>"}`，其中 `content_type` 为 `image/jpeg`、`image/png` 或默认头像使用的 `image/svg+xml`。PNG/JPEG 缩略图保持原始宽高比，不放大，最长边不超过 96 像素；头像不会因为 96 KiB 的额外限制被丢弃。头像缺失、不可用或无法安全解码时，仍返回账户资料，`avatar` 为 `null`。无效、已撤销、过期凭据或非活跃账户返回 `401`，并带 `X-AI-Gateway-Auth-Status: rejected`；认证服务故障返回 `503`，不带此标记。此接口不产生模型审计记录。
 
-7. **查看 Agent 动态**。使用同一个安装凭据调用 `GET /api/v1/dsh/activity/runtime`。Gateway 每次请求检查当前账号的 `agent_activity/read` 权限。已有安装凭据在账号具备权限时可直接读取，沿用当前登录。响应的 `data.summary` 包含 Agent 总数、在线数、工作中、阻塞和错误数，`data.agents` 返回 `collector_id`、`agent_id`、`status` 和 `last_seen_at`。管理员撤回数据视图权限后返回 `403 data_view_forbidden`，模型调用仍按原有授权执行。凭据失效返回 `401` 和 `X-AI-Gateway-Auth-Status: rejected`。
+7. **查看 Agent 动态**。沿用当前登录的安装凭据，调用与 ClaweeAgent 共享的四个接口：
+
+   - `GET /api/v1/app/activity/runtime` 返回团队实时状态和当前任务。
+   - `GET /api/v1/app/activity/statistics?range=7d` 返回团队统计、用量和 Agent 列表。
+   - `GET /api/v1/app/activity/detail?collector_id=...&agent_id=...` 返回 Agent 详情和最近上报的会话交互。
+   - `GET /api/v1/app/activity/agent-usage?collector_id=...&agent_id=...&range=7d` 返回 Agent 个人使用统计。
+
+   Gateway 每次请求检查当前账号的 `agent_activity/read` 权限。详情及个人统计沿用采集来源归属校验。数据视图权限不足返回 `403 data_view_forbidden`，凭据失效返回 `401` 和 `X-AI-Gateway-Auth-Status: rejected`。早期插件可继续使用 `GET /api/v1/dsh/activity/runtime` 读取精简运行状态。
 
 ## 运行与安全边界
 

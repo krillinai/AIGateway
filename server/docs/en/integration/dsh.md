@@ -22,7 +22,7 @@ DeepSeek Harness (DSH) can authorize access to AI Gateway’s managed models and
    {"data":{"access_token":"<opaque-token>","token_type":"Bearer","expires_at":"2026-12-20T12:00:00Z","account":{"user_id":"usr_example","name":"Example"}}}
    ```
 
-5. **Call models and revoke:** Use `Authorization: Bearer <access_token>` for `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/responses`. The Gateway applies the existing account-status policy, model-group routing, and model audit; the audit key ID identifies the installation credential, not the account key. The credential expires in 30 days and cannot be refreshed; authorize again to replace it. `POST /api/v1/auth/dsh/revoke` with the same Bearer returns `204`, including for an already revoked or unknown token. It does not use login cookies. Known expired or revoked model credentials return the existing `403 api_key_inactive` error. Model endpoints send `X-AI-Gateway-Auth-Status: rejected` only when the Gateway itself rejects a DSH credential; the same header is stripped from upstream responses. The credential cannot call MCP, admin, app, or session endpoints.
+5. **Call models and revoke:** Use `Authorization: Bearer <access_token>` for `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/responses`. The Gateway applies the existing account-status policy, model-group routing, and model audit; the audit key ID identifies the installation credential, not the account key. The credential expires in 30 days and cannot be refreshed; authorize again to replace it. `POST /api/v1/auth/dsh/revoke` with the same Bearer returns `204`, including for an already revoked or unknown token. It does not use login cookies. Known expired or revoked model credentials return the existing `403 api_key_inactive` error. Model endpoints send `X-AI-Gateway-Auth-Status: rejected` only when the Gateway itself rejects a DSH credential; the same header is stripped from upstream responses. The installation credential grants access to the model, profile, and Agent Activity endpoints listed here.
 
 6. **Read the current account:** Call `GET /api/v1/dsh/me` with the same `Authorization: Bearer <access_token>`. The endpoint accepts only a `dsh_v1_` installation credential. It does not use cookies, account keys, or credentials in query parameters. A successful response has status `200` and `Cache-Control: private, no-store`:
 
@@ -32,7 +32,14 @@ DeepSeek Harness (DSH) can authorize access to AI Gateway’s managed models and
 
    When an avatar is available, `avatar` is `{"content_type":"image/png","data_base64":"<base64>"}`, with `content_type` set to `image/jpeg`, `image/png`, or `image/svg+xml` for the generated default avatar. PNG/JPEG thumbnails preserve the aspect ratio, do not upscale, and have a longest side of at most 96 pixels. Avatars are not discarded because of an additional 96 KiB limit. If the avatar is missing, unavailable, or cannot be safely decoded, the profile still succeeds with `avatar: null`. Invalid, revoked, or expired credentials and inactive accounts receive `401` with `X-AI-Gateway-Auth-Status: rejected`. Authentication service failures receive `503` without that marker. This endpoint does not create model audit records.
 
-7. **Read Agent Activity.** Call `GET /api/v1/dsh/activity/runtime` with the same installation credential. The Gateway checks the current account’s `agent_activity/read` permission on every request. Existing credentials work with the current sign-in once the account has this permission. The response includes total, online, working, blocked, and error counts in `data.summary`, and `collector_id`, `agent_id`, `status`, and `last_seen_at` in `data.agents`. If an administrator removes the data view permission, the endpoint returns `403 data_view_forbidden` and model calls continue under their existing authorization. Invalid credentials receive `401` with `X-AI-Gateway-Auth-Status: rejected`.
+7. **Read Agent Activity.** Use the existing installation credential for the four endpoints shared with ClaweeAgent:
+
+   - `GET /api/v1/app/activity/runtime` returns team runtime status and current tasks.
+   - `GET /api/v1/app/activity/statistics?range=7d` returns team usage statistics and the Agent list.
+   - `GET /api/v1/app/activity/detail?collector_id=...&agent_id=...` returns Agent details and recently reported interactions.
+   - `GET /api/v1/app/activity/agent-usage?collector_id=...&agent_id=...&range=7d` returns individual Agent usage statistics.
+
+   The Gateway checks the active account’s `agent_activity/read` permission on every request and checks collector ownership for Agent details and individual usage. Missing permissions return `403 data_view_forbidden`. Invalid credentials return `401` with `X-AI-Gateway-Auth-Status: rejected`. Earlier DSH plugin versions can continue using `GET /api/v1/dsh/activity/runtime` for the reduced runtime snapshot.
 
 ## Operation and Security Boundaries
 
