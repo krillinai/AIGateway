@@ -44,9 +44,9 @@ func mountModelConfigurationRoutes(app *gin.RouterGroup, opts Options) {
 		c.Header("Cache-Control", "no-store")
 		principal, principalOK := currentPrincipal(c)
 		account, accountOK := currentAccount(c)
-		_, agentOK := currentClaweeAgent(c)
-		if !principalOK || !accountOK || account.UserID != principal.UserID || principal.ClientID != accounts.ClientClaweeAgent || principal.AgentID == "" || !agentOK {
-			abortAuthorizationError(c, http.StatusForbidden, "agent_context_required", "仅 Clawee Agent 可以获取模型配置")
+		_, agentOK := currentBoundAgent(c)
+		if !principalOK || !accountOK || account.UserID != principal.UserID || !accounts.IsAgentClient(principal.ClientID) || principal.AgentID == "" || !agentOK {
+			abortAuthorizationError(c, http.StatusForbidden, "agent_context_required", "仅已绑定的 Agent 可以获取模型配置")
 			return
 		}
 		if modelAccessMode(opts) == ModelAccessEnterpriseManaged {

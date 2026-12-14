@@ -522,7 +522,7 @@ func (s *Service) AuthenticateToken(ctx context.Context, plaintext, expectedAudi
 		return AuthenticatedIdentity{}, ErrInvalidSession
 	}
 	var session Session
-	if claims.ClientID == ClientClaweeAgent {
+	if IsAgentClient(claims.ClientID) {
 		// 续期沿用同一会话 ID，使退出和密码重置同时撤销新旧 Token。
 		session, err = s.store.GetSessionByID(ctx, claims.ID)
 	} else {
@@ -535,7 +535,7 @@ func (s *Service) AuthenticateToken(ctx context.Context, plaintext, expectedAudi
 		return AuthenticatedIdentity{}, err
 	}
 	expiryMatches := session.ExpiresAt.Equal(claims.ExpiresAt.Time)
-	if claims.ClientID == ClientClaweeAgent {
+	if IsAgentClient(claims.ClientID) {
 		// 允许尚未过期的在途旧 Token；JWT 自身的 exp 仍由上方解析器严格校验。
 		expiryMatches = !claims.ExpiresAt.Time.After(session.ExpiresAt) && claims.IssuedAt.Time.Equal(session.CreatedAt)
 	}
@@ -559,12 +559,12 @@ func (s *Service) AuthenticateToken(ctx context.Context, plaintext, expectedAudi
 	}, nil
 }
 
-func (s *Service) RenewClaweeSession(ctx context.Context, plaintext string) (IssuedToken, error) {
+func (s *Service) RenewAgentSession(ctx context.Context, plaintext string) (IssuedToken, error) {
 	identity, err := s.AuthenticateToken(ctx, plaintext, AudienceFrontend)
 	if err != nil {
 		return IssuedToken{}, err
 	}
-	if identity.Principal.ClientID != ClientClaweeAgent {
+	if !IsAgentClient(identity.Principal.ClientID) {
 		return IssuedToken{}, ErrInvalidSession
 	}
 	now := s.clock().UTC().Truncate(time.Second)
@@ -576,7 +576,7 @@ func (s *Service) RenewClaweeSession(ctx context.Context, plaintext string) (Iss
 		return IssuedToken{}, err
 	}
 	claims := JWTClaims{
-		ClientID: ClientClaweeAgent, AgentID: session.AgentID,
+		ClientID: identity.Principal.ClientID, AgentID: session.AgentID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer: JWTIssuer, Subject: session.UserID, Audience: jwt.ClaimStrings{AudienceFrontend}, ID: session.SessionID,
 			IssuedAt: jwt.NewNumericDate(session.CreatedAt), ExpiresAt: jwt.NewNumericDate(session.ExpiresAt),
@@ -860,16 +860,20 @@ func validTokenRequest(request TokenRequest) bool {
 }
 
 func validAgentForClient(clientID, agentID string) bool {
-	if clientID == ClientClaweeAgent {
+	if IsAgentClient(clientID) {
 		return strings.TrimSpace(agentID) != ""
 	}
 	return agentID == ""
 }
 
+func IsAgentClient(clientID string) bool {
+	return clientID == ClientClaweeAgent || clientID == ClientDSH
+}
+
 func validClientForAudience(clientID, audience string) bool {
 	switch audience {
 	case AudienceFrontend:
-		return clientID == ClientWeb || clientID == ClientElectron || clientID == ClientClaweeAgent
+		return clientID == ClientWeb || clientID == ClientElectron || IsAgentClient(clientID)
 	case AudienceAdmin:
 		return clientID == ClientWeb
 	default:

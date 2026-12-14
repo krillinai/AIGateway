@@ -2,7 +2,15 @@
 
 **English** · [简体中文](../../integration/dsh.md)
 
-DeepSeek Harness (DSH) can authorize access to AI Gateway’s managed models and the current account profile (account ID, name, and avatar) in the browser. Both use the same DSH installation credential. This flow does not issue an existing account key, web session, or MCP token to DSH. Each approved exchange creates an independent installation credential without replacing other installations’ credentials.
+The updated DeepSeek Harness (DSH) sign-in plugin keeps browser authorization and shares the Agent session service with ClaweeAgent. Authorize once again after upgrading.
+
+- `GET /api/v1/auth/dsh` advertises Agent session support as `data.agent_session: true`. The updated plugin uses `http://127.0.0.1:<port>/oauth/aigateway/callback/agent-session` with the PKCE authorization and exchange below.
+- The exchange returns the account, the bound DSH Agent ID in `data.agent.agent_id`, the Agent session JWT, and its expiration. The plugin uses `GET /api/v1/auth/me` for account details, `POST /api/v1/auth/session/renew` to renew, and `POST /api/v1/auth/logout` to sign out. Each DSH installation has its own session.
+- The Host obtains the account model key via `POST /api/v1/app/model-configuration` and calls the existing `/v1/*` model API. Agent Activity uses the same sign-in session with `/api/v1/app/activity/*`. Session revocation applies to an installation and key rotation applies to the account.
+
+## Legacy installation credentials
+
+Older DeepSeek Harness (DSH) plugins use the original callback and a DSH installation credential to access managed models, account details, and Agent Activity. Each approved exchange creates an independent installation credential.
 
 1. **Detect support:** Call `GET /api/v1/auth/dsh` without authentication. A supported Gateway returns `{"data":{"version":1}}`. The endpoints are available only on PostgreSQL-backed Gateways with `platform_managed` model access.
 2. **Start authorization:** Listen on an available port bound only to `127.0.0.1`, generate random `state` and a PKCE verifier, then open the same-origin Gateway URL below in the system browser. `state` and `code_challenge` must be the unpadded base64url encoding of 32 bytes (43 characters). For S256, compute `BASE64URL(SHA256(code_verifier))`. The verifier may contain 43–128 RFC 7636 unreserved characters. The only allowed callback is `http://127.0.0.1:<port>/oauth/aigateway/callback` with port `1`–`65535` and no query, fragment, or user information.

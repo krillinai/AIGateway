@@ -22,7 +22,7 @@ func TestClaweeSessionRenewsWithoutBreakingInflightTokens(t *testing.T) {
 	}
 	original := batch.Token(AudienceFrontend)
 	now = now.Add(6 * 24 * time.Hour)
-	renewed, err := svc.RenewClaweeSession(ctx, original.Token)
+	renewed, err := svc.RenewAgentSession(ctx, original.Token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,13 +36,13 @@ func TestClaweeSessionRenewsWithoutBreakingInflightTokens(t *testing.T) {
 	if _, err := svc.AuthenticateToken(ctx, renewed.Token, AudienceFrontend); err != nil {
 		t.Fatalf("续期后跨越原到期时间: %v", err)
 	}
-	if _, err := svc.RenewClaweeSession(ctx, original.Token); !errors.Is(err, ErrInvalidSession) {
+	if _, err := svc.RenewAgentSession(ctx, original.Token); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("过期 Token 续期 = %v", err)
 	}
 	if err := svc.RevokeToken(ctx, renewed.Token, AudienceFrontend); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.RenewClaweeSession(ctx, renewed.Token); !errors.Is(err, ErrInvalidSession) {
+	if _, err := svc.RenewAgentSession(ctx, renewed.Token); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("撤销后续期 = %v", err)
 	}
 }
@@ -80,7 +80,7 @@ func TestClaweeSessionRejectsIdleAndRevokedSessions(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := svc.RenewClaweeSession(ctx, original.Token); !errors.Is(err, ErrInvalidSession) {
+			if _, err := svc.RenewAgentSession(ctx, original.Token); !errors.Is(err, ErrInvalidSession) {
 				t.Fatalf("续期 = %v", err)
 			}
 		})

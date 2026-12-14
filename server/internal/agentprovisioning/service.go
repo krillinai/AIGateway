@@ -21,6 +21,7 @@ type Source string
 
 const (
 	SourceClaweeLogin Source = "clawee_login"
+	SourceDSHLogin    Source = "dsh_login"
 	SourceCollector   Source = "collector"
 )
 
@@ -103,13 +104,13 @@ func (s *Service) EnsureOwnedAgent(ctx context.Context, req EnsureRequest) (Ensu
 		}
 		return EnsureResult{}, err
 	}
-	if owner.UserID != req.UserID {
+	if owner.UserID != req.UserID || (req.Source == SourceDSHLogin && agent.ClientID != clientID) {
 		return EnsureResult{}, ErrAgentIDConflict
 	}
-	if req.Source == SourceClaweeLogin && agent.Status != mcpgateway.StatusActive {
+	if accounts.IsAgentClient(clientID) && req.Source != SourceCollector && agent.Status != mcpgateway.StatusActive {
 		return EnsureResult{}, ErrAgentForbidden
 	}
-	if req.Source == SourceClaweeLogin {
+	if req.Source == SourceClaweeLogin || req.Source == SourceDSHLogin {
 		if err := s.proxyGateway.EnsureAccountToken(ctx, req.UserID); err != nil {
 			return EnsureResult{}, err
 		}
@@ -121,6 +122,8 @@ func sourcePolicy(source Source, requestedClientID string) (string, string, erro
 	switch source {
 	case SourceClaweeLogin:
 		return accounts.ClientClaweeAgent, "claw-gateway-user", nil
+	case SourceDSHLogin:
+		return accounts.ClientDSH, "claw-gateway-user", nil
 	case SourceCollector:
 		return strings.TrimSpace(requestedClientID), "claw-collector", nil
 	default:

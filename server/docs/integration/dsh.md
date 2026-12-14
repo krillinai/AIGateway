@@ -2,7 +2,15 @@
 
 [English](../en/integration/dsh.md) · **简体中文**
 
-DeepSeek Harness（DSH）通过浏览器授权访问 AI Gateway 托管模型和当前账户资料（账户 ID、名称和头像）。两者共用同一个 DSH 安装凭据。此流程不会向 DSH 签发已有的账户密钥、Web 会话或 MCP Token；每次批准并兑换都会生成独立的安装凭据，不替换其他安装的凭据。
+新版 DeepSeek Harness（DSH）登录插件沿用浏览器授权交互，使用与 ClaweeAgent 共用的 Agent 会话。升级后请重新授权一次。
+
+- `GET /api/v1/auth/dsh` 在支持 Agent 会话的 Gateway 返回 `data.agent_session: true`。新版插件使用回调 `http://127.0.0.1:<port>/oauth/aigateway/callback/agent-session`，沿用下文的 PKCE 授权和兑换流程。
+- 兑换返回账号、绑定的 DSH Agent（`data.agent.agent_id`）、Agent 会话 JWT 和到期时间。插件通过 `GET /api/v1/auth/me` 读账号、`POST /api/v1/auth/session/renew` 续期、`POST /api/v1/auth/logout` 退出。同一账号下的 DSH 安装各自拥有独立会话。
+- Host 通过 `POST /api/v1/app/model-configuration` 自动取得账号级模型密钥，调用现有 `/v1/*` 接口。Agent 动态使用同一登录会话和已有 `/api/v1/app/activity/*` 接口。登录会话按安装撤销，账号级密钥按账号轮换。
+
+## 旧版安装凭据
+
+旧版 DeepSeek Harness（DSH）插件沿用原回调和 DSH 安装凭据访问托管模型、账号资料及 Agent 动态。每次批准和兑换生成独立的安装凭据。
 
 1. **探测支持**：无需登录调用 `GET /api/v1/auth/dsh`，成功返回 `{"data":{"version":1}}`。只有连接 PostgreSQL 并启用 `platform_managed` 模型网关的实例才提供这组接口。
 2. **开始授权**：客户端仅在 `127.0.0.1` 监听可用端口，生成随机 `state` 和 PKCE 验证器，在系统浏览器打开下列同源 Gateway 地址。`state` 与 `code_challenge` 均为 32 字节的无填充 base64url 编码（43 字符）；S256 挑战为 `BASE64URL(SHA256(code_verifier))`。验证器接受 RFC 7636 的 43–128 个不保留字符。回调仅允许 `http://127.0.0.1:<port>/oauth/aigateway/callback`，端口 `1`–`65535`，不得附带查询、片段或用户信息。

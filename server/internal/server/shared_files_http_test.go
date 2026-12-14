@@ -77,7 +77,7 @@ func TestClaweeAgentBindingRejectsOwnerMismatchAsAgentForbidden(t *testing.T) {
 		c.Set(principalContextKey, accounts.Principal{UserID: "other", AgentID: "agent_1", ClientID: accounts.ClientClaweeAgent})
 		c.Next()
 	})
-	router.GET("/api/v1/app/file", requireClaweeAgentBinding(accountService, proxyGateway), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET("/api/v1/app/file", requireAgentBinding(accountService, proxyGateway), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/app/file", nil))

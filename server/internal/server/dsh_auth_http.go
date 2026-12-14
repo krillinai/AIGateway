@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/krillinai/Clawee/server/internal/accounts"
+	"github.com/krillinai/Clawee/server/internal/agentprovisioning"
 	"github.com/krillinai/Clawee/server/internal/dshauth"
 )
 
@@ -36,10 +37,11 @@ const (
 	dshCodeTTL           = time.Minute
 	dshCredentialTTL     = 30 * 24 * time.Hour
 	dshRequestBodyLimit  = 4096
+	dshAgentCallback     = "/agent-session"
 )
 
 var (
-	dshRedirectPattern = regexp.MustCompile(`^http://127\.0\.0\.1:([1-9][0-9]{0,4})/oauth/aigateway/callback$`)
+	dshRedirectPattern = regexp.MustCompile(`^http://127\.0\.0\.1:([1-9][0-9]{0,4})/oauth/aigateway/callback(/agent-session)?$`)
 	dshVerifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 	dshConsentPage     = template.Must(template.New("dsh-consent").Parse(dshConsentHTML))
 )
@@ -55,9 +57,16 @@ func mountDSHAuthRoutes(auth *gin.RouterGroup, opts Options, cookies authCookieC
 	if !dshAuthEnabled(opts) {
 		return
 	}
-	h := dshAuthHandler{store: opts.DSHAuthStore, accounts: opts.AccountService, cookies: cookies, logger: opts.Logger}
+	h := dshAuthHandler{store: opts.DSHAuthStore, accounts: opts.AccountService,
+		provisioner: opts.AgentProvisioningService, cookies: cookies, logger: opts.Logger}
 	group := auth.Group("/dsh", dshRateLimit(opts.FeedbackTrustedProxies, "no-store"))
-	group.GET("", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"data": gin.H{"version": 1}}) })
+	group.GET("", func(c *gin.Context) {
+		data := gin.H{"version": 1}
+		if h.provisioner != nil {
+			data["agent_session"] = true
+		}
+		c.JSON(http.StatusOK, gin.H{"data": data})
+	})
 	group.GET("/authorize", h.authorize)
 	group.POST("/authorize", h.consent)
 	group.GET("/resume", h.resume)
@@ -125,10 +134,11 @@ func authenticateDSHAccount(req *http.Request, opts Options) (accounts.Account, 
 }
 
 type dshAuthHandler struct {
-	store    dshauth.Store
-	accounts *accounts.Service
-	cookies  authCookieConfig
-	logger   *zap.Logger
+	store       dshauth.Store
+	accounts    *accounts.Service
+	provisioner *agentprovisioning.Service
+	cookies     authCookieConfig
+	logger      *zap.Logger
 }
 
 type dshAuthorizeRequest struct{ redirect, state, challenge string }
@@ -202,7 +212,8 @@ func dshConsentCSRF(flow, sessionID string) string {
 func (h dshAuthHandler) authorize(c *gin.Context) {
 	rawQuery := c.Request.URL.RawQuery
 	req, ok := parseDSHAuthorizeQuery(rawQuery)
-	if !ok {
+	agentSession := strings.HasSuffix(req.redirect, dshAgentCallback)
+	if !ok || (agentSession && h.provisioner == nil) {
 		authBadRequest(c)
 		return
 	}
@@ -248,11 +259,13 @@ func (h dshAuthHandler) authorize(c *gin.Context) {
 	_ = dshConsentPage.Execute(c.Writer, struct {
 		Name, Redirect, CSRF string
 		DurationDays         int
+		AgentSession         bool
 	}{
 		Name:         identity.Account.DisplayName(),
 		Redirect:     req.redirect,
 		CSRF:         dshConsentCSRF(flow, identity.Principal.SessionID),
 		DurationDays: int(dshCredentialTTL / (24 * time.Hour)),
+		AgentSession: agentSession,
 	})
 }
 
@@ -357,6 +370,38 @@ func (h dshAuthHandler) token(c *gin.Context) {
 		authBadRequest(c)
 		return
 	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if strings.HasSuffix(req.RedirectURI, dshAgentCallback) {
+		if h.provisioner == nil {
+			authBadRequest(c)
+			return
+		}
+		account, err := h.store.Exchange(c.Request.Context(), hashOAuthState(req.Code), req.RedirectURI, pkceChallenge(req.CodeVerifier), nil, now)
+		if err != nil {
+			dshExchangeError(c, err)
+			return
+		}
+		ctx := c.Request.Context()
+		owner, err := h.accounts.Account(ctx, account.UserID)
+		if err != nil {
+			authError(c, err)
+			return
+		}
+		if owner.Status != accounts.StatusActive {
+			dshExchangeError(c, dshauth.ErrNotFound)
+			return
+		}
+		// The account-scoped DSH Agent survives reauthorization. Each installation has its own session.
+		digest := sha256.Sum256([]byte(owner.UserID))
+		agentID := "dsh_" + base64.RawURLEncoding.EncodeToString(digest[:])
+		result, err := issueAgentSession(ctx, h.accounts, h.provisioner, owner, agentID, accounts.ClientDSH, agentprovisioning.SourceDSHLogin)
+		if err != nil {
+			authError(c, err)
+			return
+		}
+		writeClaweeSessionResponse(c, result)
+		return
+	}
 	secret, err := randomOAuthState()
 	if err != nil {
 		authError(c, err)
@@ -367,17 +412,12 @@ func (h dshAuthHandler) token(c *gin.Context) {
 		authError(c, err)
 		return
 	}
-	now := time.Now().UTC().Truncate(time.Microsecond)
 	token := dshTokenPrefix + secret
 	credential := dshauth.Credential{ID: "dsh_" + id, Hash: hashOAuthState(token), ExpiresAt: now.Add(dshCredentialTTL)}
 	ctx := c.Request.Context()
-	account, err := h.store.Exchange(ctx, hashOAuthState(req.Code), req.RedirectURI, pkceChallenge(req.CodeVerifier), credential, now)
-	if errors.Is(err, dshauth.ErrNotFound) {
-		abortAuthorizationError(c, http.StatusBadRequest, "invalid_grant", "授权码无效或已失效")
-		return
-	}
+	account, err := h.store.Exchange(ctx, hashOAuthState(req.Code), req.RedirectURI, pkceChallenge(req.CodeVerifier), &credential, now)
 	if err != nil {
-		authError(c, err)
+		dshExchangeError(c, err)
 		return
 	}
 	if h.logger != nil {
@@ -387,6 +427,14 @@ func (h dshAuthHandler) token(c *gin.Context) {
 		"access_token": token, "token_type": "Bearer", "expires_at": credential.ExpiresAt.Format(time.RFC3339Nano),
 		"account": account,
 	}})
+}
+
+func dshExchangeError(c *gin.Context, err error) {
+	if errors.Is(err, dshauth.ErrNotFound) {
+		abortAuthorizationError(c, http.StatusBadRequest, "invalid_grant", "授权码无效或已失效")
+		return
+	}
+	authError(c, err)
 }
 
 func (h dshAuthHandler) revoke(c *gin.Context) {

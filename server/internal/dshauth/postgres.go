@@ -32,7 +32,7 @@ type Store interface {
 	StartBrowserFlow(ctx context.Context, hash, query string, now, expires time.Time) error
 	BrowserFlow(ctx context.Context, hash string, now time.Time) (string, error)
 	FinishBrowserFlow(ctx context.Context, hash string, grant *Grant, now time.Time) error
-	Exchange(ctx context.Context, codeHash, redirect, challenge string, credential Credential, now time.Time) (Account, error)
+	Exchange(ctx context.Context, codeHash, redirect, challenge string, legacyCredential *Credential, now time.Time) (Account, error)
 	Credential(ctx context.Context, hash string) (Credential, error)
 	UseCredential(ctx context.Context, id string, now time.Time) error
 	Revoke(ctx context.Context, hash string, now time.Time) error
@@ -90,10 +90,13 @@ func (s *PostgresStore) FinishBrowserFlow(ctx context.Context, hash string, gran
 	})
 }
 
-func (s *PostgresStore) Exchange(ctx context.Context, codeHash, redirect, challenge string, credential Credential, now time.Time) (Account, error) {
+func (s *PostgresStore) Exchange(ctx context.Context, codeHash, redirect, challenge string, legacyCredential *Credential, now time.Time) (Account, error) {
 	var account Account
-	// A successful exchange deletes exactly one matching code and creates one model
-	// credential in one statement. A wrong proof or redirect does not burn the code.
+	var credentialID, credentialHash, expiresAt any
+	if legacyCredential != nil {
+		credentialID, credentialHash, expiresAt = legacyCredential.ID, legacyCredential.Hash, legacyCredential.ExpiresAt
+	}
+	// Consume the code once. Legacy exchanges also create their credential atomically.
 	err := s.db.QueryRow(ctx, `WITH active_account AS MATERIALIZED (
 		SELECT a.user_id, a.name FROM accounts AS a JOIN dsh_authorization_codes AS codes USING (user_id)
 		WHERE codes.code_hash = $1 AND codes.redirect_uri = $2 AND codes.pkce_challenge = $3
@@ -105,10 +108,10 @@ func (s *PostgresStore) Exchange(ctx context.Context, codeHash, redirect, challe
 		RETURNING codes.user_id, a.name
 	), issued AS (
 		INSERT INTO dsh_model_credentials (credential_id, token_hash, user_id, created_at, expires_at)
-		SELECT $5, $6, user_id, $4, $7 FROM consumed RETURNING user_id
+		SELECT $5, $6, user_id, $4, $7 FROM consumed WHERE $5::text IS NOT NULL
 	)
-	SELECT issued.user_id, consumed.name FROM issued JOIN consumed USING (user_id)`,
-		codeHash, redirect, challenge, now, credential.ID, credential.Hash, credential.ExpiresAt).Scan(&account.UserID, &account.Name)
+	SELECT user_id, name FROM consumed`,
+		codeHash, redirect, challenge, now, credentialID, credentialHash, expiresAt).Scan(&account.UserID, &account.Name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}

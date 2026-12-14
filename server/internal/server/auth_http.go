@@ -23,6 +23,7 @@ const (
 	registrationRollbackTimeout   = 5 * time.Second
 	accountContextKey             = "account"
 	principalContextKey           = "principal"
+	boundAgentContextKey          = "bound_agent"
 	claweeAgentContextKey         = "clawee_agent"
 )
 
@@ -216,9 +217,9 @@ func handleLogin(accountSvc *accounts.Service, rbacSvc *rbac.Service, provisione
 	}
 }
 
-func handleRenewClaweeSession(accountSvc *accounts.Service) gin.HandlerFunc {
+func handleRenewAgentSession(accountSvc *accounts.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		issued, err := accountSvc.RenewClaweeSession(c.Request.Context(), bearerToken(c.Request))
+		issued, err := accountSvc.RenewAgentSession(c.Request.Context(), bearerToken(c.Request))
 		if err != nil {
 			authError(c, err)
 			return
@@ -322,7 +323,7 @@ func handleMe(accountSvc *accounts.Service, rbacSvc *rbac.Service, dingtalkOpts 
 		}
 		data["dingtalk_bound"] = bound
 		data["local_password_configured"] = account.PasswordHash != ""
-		if agent, ok := currentClaweeAgent(c); ok {
+		if agent, ok := currentBoundAgent(c); ok {
 			data["agent"] = claweeAgentResponse(agent)
 		}
 		c.JSON(http.StatusOK, gin.H{"data": data})
@@ -359,10 +360,10 @@ func requireJWT(accountSvc *accounts.Service, audience, cookieName string) gin.H
 	}
 }
 
-func requireClaweeAgentBinding(accountSvc *accounts.Service, proxyGateway *mcpgateway.Service) gin.HandlerFunc {
+func requireAgentBinding(accountSvc *accounts.Service, proxyGateway *mcpgateway.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		principal, ok := currentPrincipal(c)
-		if !ok || principal.ClientID != accounts.ClientClaweeAgent {
+		if !ok || !accounts.IsAgentClient(principal.ClientID) {
 			c.Next()
 			return
 		}
@@ -384,7 +385,8 @@ func requireClaweeAgentBinding(accountSvc *accounts.Service, proxyGateway *mcpga
 			return
 		}
 		agent, err := proxyGateway.Store().GetAgent(c.Request.Context(), principal.AgentID)
-		if errors.Is(err, mcpgateway.ErrAgentNotFound) || (err == nil && agent.Status != mcpgateway.StatusActive) {
+		if errors.Is(err, mcpgateway.ErrAgentNotFound) || (err == nil && (agent.Status != mcpgateway.StatusActive ||
+			(principal.ClientID == accounts.ClientDSH && agent.ClientID != accounts.ClientDSH))) {
 			abortAuthorizationError(c, http.StatusForbidden, "agent_forbidden", "Agent 不可用")
 			return
 		}
@@ -392,7 +394,11 @@ func requireClaweeAgentBinding(accountSvc *accounts.Service, proxyGateway *mcpga
 			abortAuthorizationError(c, http.StatusInternalServerError, "internal_error", "认证服务错误")
 			return
 		}
-		c.Set(claweeAgentContextKey, agent)
+		if principal.ClientID == accounts.ClientClaweeAgent {
+			c.Set(claweeAgentContextKey, agent)
+		} else {
+			c.Set(boundAgentContextKey, agent)
+		}
 		c.Next()
 	}
 }
@@ -491,12 +497,17 @@ func currentPrincipal(c *gin.Context) (accounts.Principal, bool) {
 }
 
 func currentClaweeAgent(c *gin.Context) (mcpgateway.AgentRegistration, bool) {
-	value, ok := c.Get(claweeAgentContextKey)
-	if !ok {
-		return mcpgateway.AgentRegistration{}, false
-	}
+	value, _ := c.Get(claweeAgentContextKey)
 	agent, ok := value.(mcpgateway.AgentRegistration)
 	return agent, ok
+}
+
+func currentBoundAgent(c *gin.Context) (mcpgateway.AgentRegistration, bool) {
+	value, _ := c.Get(boundAgentContextKey)
+	if agent, ok := value.(mcpgateway.AgentRegistration); ok {
+		return agent, true
+	}
+	return currentClaweeAgent(c)
 }
 
 func claweeAgentResponse(agent mcpgateway.AgentRegistration) gin.H {
@@ -511,18 +522,22 @@ type claweeSessionResult struct {
 }
 
 func issueClaweeSession(ctx context.Context, accountSvc *accounts.Service, provisioner *agentprovisioning.Service, account accounts.Account, agentID string) (claweeSessionResult, error) {
+	return issueAgentSession(ctx, accountSvc, provisioner, account, agentID, accounts.ClientClaweeAgent, agentprovisioning.SourceClaweeLogin)
+}
+
+func issueAgentSession(ctx context.Context, accountSvc *accounts.Service, provisioner *agentprovisioning.Service, account accounts.Account, agentID, clientID string, source agentprovisioning.Source) (claweeSessionResult, error) {
 	if provisioner == nil {
 		return claweeSessionResult{}, errAgentProvisioningServiceUnavailable
 	}
 	ensured, err := provisioner.EnsureOwnedAgent(ctx, agentprovisioning.EnsureRequest{
-		UserID: account.UserID, AgentID: agentID, ClientID: accounts.ClientClaweeAgent,
-		DisplayName: account.DisplayName(), Source: agentprovisioning.SourceClaweeLogin,
+		UserID: account.UserID, AgentID: agentID, ClientID: clientID,
+		DisplayName: account.DisplayName(), Source: source,
 	})
 	if err != nil {
 		return claweeSessionResult{}, err
 	}
 	tokens, err := accountSvc.IssueTokens(ctx, account, []accounts.TokenRequest{{
-		Audience: accounts.AudienceFrontend, ClientID: accounts.ClientClaweeAgent, AgentID: ensured.Agent.AgentID,
+		Audience: accounts.AudienceFrontend, ClientID: clientID, AgentID: ensured.Agent.AgentID,
 	}})
 	if err != nil {
 		return claweeSessionResult{}, err
@@ -649,7 +664,7 @@ func mountAuthRoutes(auth *gin.RouterGroup, opts Options, cookies authCookieConf
 	logout := handleLogout(opts.AccountService, cookies)
 	me := handleMe(opts.AccountService, opts.RBACService, opts.DingTalkAuth, opts.ActivityReportingEnabled, modelAccessMode(opts) == ModelAccessPlatformManaged, opts.ExternalFeedbackAllowed)
 	requireFrontend := requireJWT(opts.AccountService, accounts.AudienceFrontend, cookies.FrontendName)
-	requireClaweeAgent := requireClaweeAgentBinding(opts.AccountService, opts.ProxyGateway)
+	requireBoundAgent := requireAgentBinding(opts.AccountService, opts.ProxyGateway)
 
 	auth.POST("/register", register)
 	auth.POST("/login", login)
@@ -661,6 +676,6 @@ func mountAuthRoutes(auth *gin.RouterGroup, opts Options, cookies authCookieConf
 	auth.GET("/avatar/:user_id", requireFrontend, handleGetAccountAvatar(opts.AccountService))
 	auth.POST("/avatar", requireFrontend, handleUploadAccountAvatar(opts.AccountService))
 	auth.DELETE("/avatar", requireFrontend, handleDeleteAccountAvatar(opts.AccountService))
-	auth.GET("/me", requireFrontend, requireClaweeAgent, me)
-	auth.POST("/session/renew", requireFrontend, requireClaweeAgent, handleRenewClaweeSession(opts.AccountService))
+	auth.GET("/me", requireFrontend, requireBoundAgent, me)
+	auth.POST("/session/renew", requireFrontend, requireBoundAgent, handleRenewAgentSession(opts.AccountService))
 }

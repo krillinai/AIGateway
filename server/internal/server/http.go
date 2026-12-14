@@ -262,7 +262,7 @@ func NewRouter(opts Options) http.Handler {
 
 	if opts.AccountService != nil {
 		appAPI.Use(requireAppAccount(opts, cookieName))
-		appAPI.Use(requireClaweeAgentBinding(opts.AccountService, opts.ProxyGateway))
+		appAPI.Use(requireAgentBinding(opts.AccountService, opts.ProxyGateway))
 		adminAPI.Use(requireJWT(opts.AccountService, accounts.AudienceAdmin, adminCookieName))
 	}
 	mountClientDownloadsRoutes(api, adminAPI, opts)

@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/krillinai/Clawee/server/internal/accounts"
+	"github.com/krillinai/Clawee/server/internal/agentprovisioning"
 	"github.com/krillinai/Clawee/server/internal/dingtalk"
 	"github.com/krillinai/Clawee/server/internal/dshauth"
 	"github.com/krillinai/Clawee/server/internal/mcpgateway"
@@ -39,9 +40,13 @@ const (
 var dshCSRFField = regexp.MustCompile(`name="csrf" value="([A-Za-z0-9_-]{43})"`)
 
 func dshFlowURL() string {
+	return dshFlowURLFor(dshCallback)
+}
+
+func dshFlowURLFor(callback string) string {
 	challenge := sha256.Sum256([]byte(dshVerifier))
 	return dshTestPath + "/authorize?" + url.Values{
-		"redirect_uri": {dshCallback}, "state": {dshState},
+		"redirect_uri": {callback}, "state": {dshState},
 		"code_challenge": {base64.RawURLEncoding.EncodeToString(challenge[:])}, "code_challenge_method": {"S256"},
 	}.Encode()
 }
@@ -154,8 +159,10 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 	}
 
 	gatewayStore := store.NewMCPGatewayStore(pool)
+	proxy := mcpgateway.NewService(mcpgateway.Config{Store: gatewayStore, TokenCipher: cipher})
 	opts := server.Options{AccountService: accountService, RBACService: rbacService, DSHAuthStore: dshauth.NewPostgresStore(pool), SessionCookieSecure: true,
-		ProxyGateway: mcpgateway.NewService(mcpgateway.Config{Store: gatewayStore}), ModelGroupStore: modelGroups, ModelUpstreamStore: modelGroups, ModelCredentialCipher: cipher,
+		AgentProvisioningService: agentprovisioning.NewService(accountService, proxy),
+		ProxyGateway:             proxy, ModelGroupStore: modelGroups, ModelUpstreamStore: modelGroups, ModelCredentialCipher: cipher,
 		MCPAuth: server.MCPAuthOptions{Enabled: true, RequiredScopes: []string{"mcp:call"}, AccountTokenStore: gatewayStore, AccountService: accountService},
 		DingTalkAuth: server.DingTalkAuthOptions{Enabled: true, ProviderKey: "default", RedirectURL: "https://gateway.test/api/v1/auth/dingtalk/callback", StateTTL: 10 * time.Minute,
 			Client: fakeDingTalkClient{member: dingtalk.Member{UnionID: "dsh-staff", UserID: "staff-1", Name: "DSH Tester", Email: "dsh@example.com"}}},
@@ -163,7 +170,7 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 	router := server.NewRouter(opts)
 	preflight := dshRequest(router, "GET", dshTestPath, "", "", "")
 	dshExpectStatus(t, preflight, 200)
-	if preflight.Body.String() != `{"data":{"version":1}}` {
+	if preflight.Body.String() != `{"data":{"agent_session":true,"version":1}}` {
 		t.Fatalf("preflight response: %s", preflight.Body.String())
 	}
 
@@ -369,6 +376,92 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 	if profile.Header().Get("X-AI-Gateway-Auth-Status") != "rejected" {
 		t.Fatal("profile response did not identify the revoked credential")
 	}
+
+	t.Run("shared agent session", func(t *testing.T) {
+		callback := dshCallback + "/agent-session"
+		authorize := dshRequest(router, "GET", dshFlowURLFor(callback), "", "", "", web)
+		dshExpectStatus(t, authorize, 200)
+		match := dshCSRFField.FindStringSubmatch(authorize.Body.String())
+		if len(match) != 2 || !strings.Contains(authorize.Body.String(), "MCP 工具") {
+			t.Fatal("missing consent for the shared Agent session")
+		}
+		approved := dshConsentRequest(router, match[1], "approve",
+			cookieByName(t, authorize.Result().Cookies(), "__Host-claw_dsh_flow"), web)
+		dshExpectStatus(t, approved, 303)
+		location, err := url.Parse(approved.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := location.Query().Get("code")
+		dshExpectStatus(t, dshExchangeRequest(router, code, dshCallback, dshVerifier), 400)
+		exchanged := dshExchangeRequest(router, code, callback, dshVerifier)
+		dshExpectStatus(t, exchanged, 200)
+		dshExpectStatus(t, dshExchangeRequest(router, code, callback, dshVerifier), 400)
+
+		var login struct {
+			Data struct {
+				Token string `json:"access_token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(exchanged.Body.Bytes(), &login); err != nil {
+			t.Fatal(err)
+		}
+		session := login.Data.Token
+		identity, err := accountService.AuthenticateToken(ctx, session, accounts.AudienceFrontend)
+		if err != nil || identity.Principal.ClientID != accounts.ClientDSH ||
+			identity.Account.UserID != reg.Account.UserID || identity.Principal.AgentID == "" {
+			t.Fatalf("unexpected Agent session: %v", err)
+		}
+		me := dshRequest(router, "GET", "/api/v1/auth/me", "", "", session)
+		dshExpectStatus(t, me, 200)
+		if !strings.Contains(me.Body.String(), identity.Principal.AgentID) {
+			t.Fatal("missing DSH Agent binding")
+		}
+		model := dshRequest(router, "POST", "/api/v1/app/model-configuration", "", "", session)
+		dshExpectStatus(t, model, 200)
+		var modelConfig struct {
+			Data struct {
+				Key string `json:"api_key"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(model.Body.Bytes(), &modelConfig); err != nil {
+			t.Fatal(err)
+		}
+		key := modelConfig.Data.Key
+		dshExpectStatus(t, dshRequest(router, "GET", "/v1/models", "", "", key), 200)
+		reveal := dshRequest(router, "POST", "/api/v1/app/mcp/token/reveal", "", "", session)
+		dshExpectStatus(t, reveal, 200)
+		if key == "" || !strings.Contains(reveal.Body.String(), key) {
+			t.Fatal("model and MCP clients did not receive the same account key")
+		}
+		initialize := func(token string) *httptest.ResponseRecorder {
+			body := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"dsh-test","version":"v1"}}}`)
+			req := httptest.NewRequest(http.MethodPost, "/mcp", body)
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("X-Claw-Agent-ID", identity.Principal.AgentID)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("Mcp-Protocol-Version", "2025-11-25")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			return rec
+		}
+		dshExpectStatus(t, initialize(key), 200)
+		dshExpectStatus(t, initialize(session), 401)
+		renewed := dshRequest(router, "POST", "/api/v1/auth/session/renew", "", "", session)
+		dshExpectStatus(t, renewed, 200)
+		if err := json.Unmarshal(renewed.Body.Bytes(), &login); err != nil {
+			t.Fatal(err)
+		}
+		dshExpectStatus(t, dshRequest(router, "POST", "/api/v1/auth/logout", "", "", login.Data.Token), 204)
+		dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/auth/me", "", "", session), 401)
+		dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/auth/me", "", "", login.Data.Token), 401)
+		dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/auth/me", "", "", "", web), 200)
+		var legacyCredentials int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM dsh_model_credentials`).Scan(&legacyCredentials); err != nil || legacyCredentials != 1 {
+			t.Fatalf("shared Agent exchange created a legacy credential: %d, %v", legacyCredentials, err)
+		}
+	})
 
 	// Returning from existing DingTalk login also lands on consent, not issuance.
 	second := dshRequest(router, "GET", dshFlowURL(), "", "", "")

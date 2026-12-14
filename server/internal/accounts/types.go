@@ -17,6 +17,7 @@ const (
 	ClientWeb         = "web"
 	ClientElectron    = "electron"
 	ClientClaweeAgent = "clawee-agent"
+	ClientDSH         = "dsh"
 )
 
 type Account struct {

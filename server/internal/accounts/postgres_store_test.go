@@ -322,7 +322,7 @@ func TestPostgresClaweeSessionRenewal(t *testing.T) {
 	}
 	original := batch.Token(AudienceFrontend)
 	now = now.Add(30 * time.Minute)
-	renewed, err := svc.RenewClaweeSession(ctx, original.Token)
+	renewed, err := svc.RenewAgentSession(ctx, original.Token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestPostgresClaweeSessionRenewal(t *testing.T) {
 		t.Fatalf("续期后跨越原到期时间: %v", err)
 	}
 	now = renewed.Session.ExpiresAt
-	if _, err := svc.RenewClaweeSession(ctx, renewed.Token); !errors.Is(err, ErrInvalidSession) {
+	if _, err := svc.RenewAgentSession(ctx, renewed.Token); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("闲置到期后续期 = %v", err)
 	}
 	if _, err := store.ExtendSession(ctx, original.Session.SessionID, now, now.Add(time.Hour)); !errors.Is(err, ErrSessionNotFound) {
