@@ -279,3 +279,50 @@ func TestBindModelActivityRequiresOwnedActiveAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestBindModelActivityUsesDSHRegistrationAndHeaders(t *testing.T) {
+	ctx := context.Background()
+	accountStore := accounts.NewMemoryStore()
+	if err := accountStore.SaveAccount(ctx, accounts.Account{UserID: "owner", Status: accounts.StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	if err := accountStore.SaveAccountAgent(ctx, accounts.AccountAgent{UserID: "owner", AgentID: "dsh-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	store := mcpgateway.NewMemoryStore()
+	if err := store.SaveAgent(ctx, mcpgateway.AgentRegistration{AgentID: "dsh-agent", ClientID: accounts.ClientDSH, Status: mcpgateway.StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{AccountService: accounts.NewService(accounts.Config{Store: accountStore}), ProxyGateway: mcpgateway.NewService(mcpgateway.Config{Store: store})}
+	for _, tc := range []struct {
+		name, user, headerAgent, session, turn string
+		wantAgent, wantType, wantTurn          string
+	}{
+		{"归属匹配", "owner", "dsh-agent", "local", "2", "dsh-agent", "dsh", "2"},
+		{"轮次缺失", "owner", "dsh-agent", "local", "", "dsh-agent", "dsh", ""},
+		{"会话缺失", "owner", "dsh-agent", "", "2", "dsh-agent", "dsh", ""},
+		{"其他账号", "other", "dsh-agent", "local", "2", "", "unknown", ""},
+		{"客户端自行声明", "owner", "", "", "", "", "unknown", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			c.Request.Header.Set("X-Client-Type", "dsh")
+			if tc.headerAgent != "" {
+				c.Request.Header.Set("X-Claw-Agent-ID", tc.headerAgent)
+				c.Request.Header.Set("X-Claw-Session-ID", tc.session)
+				c.Request.Header.Set("X-Claw-Turn-ID", tc.turn)
+				c.Request.Header.Set("X-Codex-Turn-Metadata", `{"thread_id":"codex-session","turn_id":"codex-turn"}`)
+			}
+			record := mcpgateway.ModelProxyAuditRecord{UserID: tc.user, Endpoint: "/v1/chat/completions"}
+			bindModelActivity(c, opts, &record, nil)
+			wantSession := ""
+			if tc.wantAgent != "" {
+				wantSession = tc.session
+			}
+			if record.AgentID != tc.wantAgent || record.ClientType != tc.wantType || record.SessionID != wantSession || record.TurnID != tc.wantTurn {
+				t.Fatalf("关联结果错误: %+v", record)
+			}
+		})
+	}
+}

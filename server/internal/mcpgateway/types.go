@@ -455,6 +455,7 @@ type ModelActivityContent struct {
 const (
 	ModelActivityClientUnknown   = "unknown"
 	ModelActivityClientClawee    = "clawee_agent"
+	ModelActivityClientDSH       = "dsh"
 	ModelActivityClientCodex     = "codex_cli"
 	ModelActivityClientClaude    = "claude_code"
 	ModelActivityClientWorkBuddy = "workbuddy"

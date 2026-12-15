@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/krillinai/Clawee/server/internal/accounts"
+	"github.com/krillinai/Clawee/server/internal/activity"
 	"github.com/krillinai/Clawee/server/internal/agentprovisioning"
 	"github.com/krillinai/Clawee/server/internal/dingtalk"
 	"github.com/krillinai/Clawee/server/internal/dshauth"
@@ -160,7 +161,12 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 
 	gatewayStore := store.NewMCPGatewayStore(pool)
 	proxy := mcpgateway.NewService(mcpgateway.Config{Store: gatewayStore, TokenCipher: cipher})
+	activityService, err := activity.NewService(nil, nil, nil, "Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
 	opts := server.Options{AccountService: accountService, RBACService: rbacService, DSHAuthStore: dshauth.NewPostgresStore(pool), SessionCookieSecure: true,
+		ActivityService:          activityService,
 		AgentProvisioningService: agentprovisioning.NewService(accountService, proxy),
 		ProxyGateway:             proxy, ModelGroupStore: modelGroups, ModelUpstreamStore: modelGroups, ModelCredentialCipher: cipher,
 		MCPAuth: server.MCPAuthOptions{Enabled: true, RequiredScopes: []string{"mcp:call"}, AccountTokenStore: gatewayStore, AccountService: accountService},
@@ -429,6 +435,33 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 		}
 		key := modelConfig.Data.Key
 		dshExpectStatus(t, dshRequest(router, "GET", "/v1/models", "", "", key), 200)
+		for i := 0; i < 2; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"dsh-test-model","messages":[{"role":"user","content":"任务"}]}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Claw-Agent-ID", identity.Principal.AgentID)
+			req.Header.Set("X-Claw-Session-ID", "dsh-session")
+			req.Header.Set("X-Claw-Turn-ID", "1")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			dshExpectStatus(t, rec, 200)
+		}
+		overview := dshRequest(router, "GET", "/api/v1/admin/activity/model-overview?client_type=dsh", "", "", "",
+			cookieByName(t, adminLogin.Result().Cookies(), "claw_admin_token"))
+		dshExpectStatus(t, overview, 200)
+		var activityResponse struct {
+			Data mcpgateway.ModelActivityOverview `json:"data"`
+		}
+		if err := json.Unmarshal(overview.Body.Bytes(), &activityResponse); err != nil {
+			t.Fatal(err)
+		}
+		agents := activityResponse.Data.Agents
+		if len(agents) != 1 || agents[0].AgentID != identity.Principal.AgentID || agents[0].AgentName != "DeepSeek Harness" ||
+			agents[0].UserID != reg.Account.UserID || agents[0].ClientType != "dsh" ||
+			agents[0].SessionCount != 1 || agents[0].TurnCount != 1 || agents[0].RequestCount != 2 ||
+			agents[0].TotalTokens == nil || *agents[0].TotalTokens != 4 {
+			t.Fatalf("unexpected DSH activity: %+v", agents)
+		}
 		reveal := dshRequest(router, "POST", "/api/v1/app/mcp/token/reveal", "", "", session)
 		dshExpectStatus(t, reveal, 200)
 		if key == "" || !strings.Contains(reveal.Body.String(), key) {

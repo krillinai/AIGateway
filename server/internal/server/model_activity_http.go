@@ -184,7 +184,7 @@ func modelActivityNames(c *gin.Context, opts Options, userID, clientType, agentI
 		}
 	}
 	agentName := modelActivityClientLabel(clientType)
-	if agentID != "" {
+	if agentID != "" && clientType != mcpgateway.ModelActivityClientDSH {
 		agentName = agentID
 		if agent, err := opts.ProxyGateway.Store().GetAgent(c.Request.Context(), agentID); err == nil && strings.TrimSpace(agent.Name) != "" {
 			agentName = agent.Name
@@ -197,6 +197,8 @@ func modelActivityClientLabel(clientType string) string {
 	switch clientType {
 	case mcpgateway.ModelActivityClientClawee:
 		return "未关联智能体"
+	case mcpgateway.ModelActivityClientDSH:
+		return "DeepSeek Harness"
 	case mcpgateway.ModelActivityClientCodex:
 		return "Codex CLI"
 	case mcpgateway.ModelActivityClientClaude:

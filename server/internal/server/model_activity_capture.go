@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/krillinai/Clawee/server/internal/accounts"
 	"github.com/krillinai/Clawee/server/internal/mcpgateway"
 	"github.com/krillinai/Clawee/server/internal/office/claweeactivity"
 )
@@ -127,18 +128,31 @@ func bindModelActivity(c *gin.Context, opts Options, record *mcpgateway.ModelPro
 		record.ActivityContent.InputStatus = "available"
 	}
 	record.ClientType = mcpgateway.ModelActivityClientUnknown
-	agentID := modelActivityHeader(c.Request.Header, "X-Claw-Agent-ID")
-	agentHeaderPresent := len(c.Request.Header.Values("X-Claw-Agent-ID")) > 0
+	headers := c.Request.Header
+	agentID := modelActivityHeader(headers, "X-Claw-Agent-ID")
+	agentHeaderPresent := len(headers.Values("X-Claw-Agent-ID")) > 0
 	agentValid := false
 	if agentID != "" && opts.AccountService != nil && opts.ProxyGateway != nil {
 		owner, err := opts.AccountService.AccountForAgent(c.Request.Context(), agentID)
 		if err == nil && owner.UserID == record.UserID {
 			agent, agentErr := opts.ProxyGateway.Store().GetAgent(c.Request.Context(), agentID)
 			agentValid = agentErr == nil && agent.Status == mcpgateway.StatusActive
+			if agentValid && agent.ClientID == accounts.ClientDSH {
+				record.ClientType = mcpgateway.ModelActivityClientDSH
+			}
 		}
 	}
 	if agentValid {
 		record.AgentID = agentID
+		if record.ClientType == mcpgateway.ModelActivityClientDSH {
+			if sessionID := modelActivityHeader(headers, "X-Claw-Session-ID"); sessionID != "" {
+				record.SessionID, record.SessionSource = sessionID, "dsh_header"
+				if turnID := modelActivityHeader(headers, "X-Claw-Turn-ID"); turnID != "" {
+					record.TurnID, record.TurnSource = turnID, "dsh_header"
+				}
+			}
+			return
+		}
 		record.ClientType = mcpgateway.ModelActivityClientClawee
 	}
 
