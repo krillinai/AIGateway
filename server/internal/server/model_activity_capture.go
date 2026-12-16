@@ -258,20 +258,21 @@ func modelActivityInput(endpoint string, payload map[string]any) string {
 
 type modelActivityBlockKey struct{ Output, Content int }
 type modelActivityCapture struct {
-	stream     bool
-	responses  bool
-	pending    []byte
-	previousCR bool
-	event      []byte
-	eventBytes int
-	skipping   bool
-	truncated  bool
-	ended      bool
-	failed     bool
-	blocks     map[modelActivityBlockKey]string
-	size       int
-	toolCalls  []mcpgateway.ModelActivityToolCall
-	toolIndex  map[string]int
+	stream       bool
+	responses    bool
+	pending      []byte
+	previousCR   bool
+	event        []byte
+	eventBytes   int
+	skipping     bool
+	truncated    bool
+	ended        bool
+	failed       bool
+	finishReason string
+	blocks       map[modelActivityBlockKey]string
+	size         int
+	toolCalls    []mcpgateway.ModelActivityToolCall
+	toolIndex    map[string]int
 }
 
 func modelActivityTextWithLimit(text string, limit int) (string, bool) {
@@ -459,6 +460,9 @@ func (a *modelActivityCapture) consumeEvent(data []byte) {
 				a.setBlock(modelActivityBlockKey{}, text, true)
 			}
 			a.captureChatToolCalls(delta)
+			if reason := modelActivityFinishReason(choice["finish_reason"]); reason != "" {
+				a.finishReason = reason
+			}
 		}
 		if value["error"] != nil {
 			a.failed = true
@@ -507,6 +511,16 @@ func toolCallTypeForEvent(kind string) string {
 		return "mcp_call"
 	default:
 		return "function_call"
+	}
+}
+
+func modelActivityFinishReason(value any) string {
+	reason := activityString(value)
+	switch reason {
+	case "stop", "length", "tool_calls", "function_call", "content_filter":
+		return reason
+	default:
+		return ""
 	}
 }
 
@@ -619,6 +633,7 @@ func (a *modelActivityCapture) Finalize(content *mcpgateway.ModelActivityContent
 				choice, _ := choices[0].(map[string]any)
 				message, _ := choice["message"].(map[string]any)
 				a.readChatMessage(message)
+				a.finishReason = modelActivityFinishReason(choice["finish_reason"])
 			}
 		}
 		a.ended = err == nil && json.Valid(responseJSON)
@@ -640,6 +655,9 @@ func (a *modelActivityCapture) Finalize(content *mcpgateway.ModelActivityContent
 	content.OutputText, content.OutputTruncated = modelActivityText(text.String())
 	content.OutputTruncated = content.OutputTruncated || a.truncated
 	content.ToolCalls = append(content.ToolCalls[:0], a.toolCalls...)
+	if transportOK && a.ended && !a.failed {
+		content.FinishReason = a.finishReason
+	}
 	content.OutputStatus = "unavailable"
 	if content.OutputText != "" || len(content.ToolCalls) > 0 {
 		content.OutputStatus = "partial"

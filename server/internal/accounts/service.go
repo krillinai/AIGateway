@@ -553,6 +553,18 @@ func (s *Service) AuthenticateToken(ctx context.Context, plaintext, expectedAudi
 	if account.Status != StatusActive {
 		return AuthenticatedIdentity{}, ErrInvalidSession
 	}
+	if claims.ClientID == ClientDSH {
+		now := s.clock().UTC()
+		if session.LastSeenAt == nil || now.Sub(*session.LastSeenAt) >= 30*time.Second {
+			session, err = s.store.ExtendSession(ctx, session.SessionID, now, session.ExpiresAt)
+			if errors.Is(err, ErrSessionNotFound) {
+				return AuthenticatedIdentity{}, ErrInvalidSession
+			}
+			if err != nil {
+				return AuthenticatedIdentity{}, err
+			}
+		}
+	}
 	return AuthenticatedIdentity{
 		Account: account, Session: session,
 		Principal: Principal{UserID: claims.Subject, AgentID: claims.AgentID, SessionID: claims.ID, Audience: expectedAudience, ClientID: claims.ClientID},

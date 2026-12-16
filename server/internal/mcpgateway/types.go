@@ -449,6 +449,7 @@ type ModelActivityContent struct {
 	OutputStatus    string                  `json:"output_status"`
 	InputTruncated  bool                    `json:"input_truncated"`
 	OutputTruncated bool                    `json:"output_truncated"`
+	FinishReason    string                  `json:"finish_reason,omitempty"`
 	ToolCalls       []ModelActivityToolCall `json:"tool_calls,omitempty"`
 }
 

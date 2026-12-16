@@ -11,11 +11,20 @@ import (
 
 func (s *PostgresStore) Statistics(ctx context.Context, start, end time.Time) (activity.ActivitySnapshot, error) {
 	var result activity.ActivitySnapshot
-	err := s.db.QueryRowContext(ctx, `
+	err := s.db.QueryRowContext(ctx, "WITH "+dshActivityCTEs+`
+, active_employees AS (
+  SELECT ct.user_id
+  FROM office_agent_turns t
+  JOIN office_collector_tokens ct ON ct.collector_id = t.collector_id
+  WHERE ct.user_id IS NOT NULL AND t.started_at >= $1 AND t.started_at < $2
+  UNION
+  SELECT user_id FROM dsh_requests WHERE created_at >= $1
+)
 SELECT
-  COUNT(DISTINCT ct.user_id) FILTER (WHERE t.started_at >= $1 AND t.started_at < $2),
+  (SELECT COUNT(*) FROM active_employees),
   COUNT(DISTINCT (t.collector_id, t.agent_id)) FILTER (WHERE t.started_at >= $1 AND t.started_at < $2),
   COUNT(DISTINCT (t.collector_id, t.agent_id, t.turn_id)) FILTER (WHERE t.completed_at >= $1 AND t.completed_at < $2)
+    + (SELECT COUNT(*) FROM dsh_turns WHERE finished_turn AND ended_at >= $1 AND ended_at < $2)
 FROM office_agent_turns t
 JOIN office_collector_tokens ct ON ct.collector_id = t.collector_id
 WHERE ct.user_id IS NOT NULL
@@ -30,8 +39,8 @@ WHERE ct.user_id IS NOT NULL
 		timezone = "UTC"
 	}
 	var activeUsers, totalUsers int64
-	err = s.db.QueryRowContext(ctx, `
-WITH daily_sessions AS (
+	err = s.db.QueryRowContext(ctx, "WITH "+dshActivityCTEs+`
+, daily_sessions AS (
   SELECT ct.user_id, (t.started_at AT TIME ZONE $3)::date AS activity_date
   FROM office_agent_turns t
   JOIN office_collector_tokens ct ON ct.collector_id = t.collector_id
@@ -41,7 +50,11 @@ WITH daily_sessions AS (
     AND t.status <> 'error'
     AND t.started_at >= $1
     AND t.started_at < $2
-  GROUP BY ct.user_id, (t.started_at AT TIME ZONE $3)::date
+  UNION
+  SELECT r.user_id, (r.created_at AT TIME ZONE $3)::date
+  FROM dsh_requests r
+  JOIN accounts a ON a.user_id = r.user_id AND a.status = 'active'
+  WHERE r.session_id <> '' AND r.status = 'succeeded' AND r.created_at >= $1
 ), user_activity AS (
   SELECT user_id, COUNT(*) AS active_days
   FROM daily_sessions
@@ -93,6 +106,17 @@ LEFT JOIN accounts owner ON owner.user_id = ct.user_id
 	if err := agentRows.Err(); err != nil {
 		return activity.ActivitySnapshot{}, err
 	}
+	agentRows.Close()
+	dshAgents, err := s.dshAgents(ctx, start, end)
+	if err != nil {
+		return activity.ActivitySnapshot{}, err
+	}
+	for _, agent := range dshAgents {
+		if agent.ModelRequestCount > 0 {
+			result.ActiveAgents++
+		}
+	}
+	result.Agents = append(result.Agents, dshAgents...)
 	externalAgents, err := s.externalAgentActivities(ctx, start, end)
 	if err != nil {
 		return activity.ActivitySnapshot{}, err

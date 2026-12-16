@@ -18,13 +18,18 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/krillinai/Clawee/server/internal/accounts"
 	"github.com/krillinai/Clawee/server/internal/activity"
 	"github.com/krillinai/Clawee/server/internal/agentprovisioning"
+	"github.com/krillinai/Clawee/server/internal/dataaccess"
 	"github.com/krillinai/Clawee/server/internal/dingtalk"
 	"github.com/krillinai/Clawee/server/internal/dshauth"
 	"github.com/krillinai/Clawee/server/internal/mcpgateway"
+	"github.com/krillinai/Clawee/server/internal/office/dashboard"
+	"github.com/krillinai/Clawee/server/internal/office/httpapi"
+	officestore "github.com/krillinai/Clawee/server/internal/office/store"
 	"github.com/krillinai/Clawee/server/internal/rbac"
 	"github.com/krillinai/Clawee/server/internal/server"
 	"github.com/krillinai/Clawee/server/internal/store"
@@ -137,7 +142,7 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 		upstreamRequests <- r.URL.Path + " " + r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-AI-Gateway-Auth-Status", "rejected")
-		_, _ = io.WriteString(w, `{"id":"test-completion","object":"chat.completion","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+		_, _ = io.WriteString(w, `{"id":"test-completion","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"完成"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 	}))
 	defer upstream.Close()
 	modelGroups := mcpgateway.NewMemoryModelGroupStore()
@@ -161,11 +166,19 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 
 	gatewayStore := store.NewMCPGatewayStore(pool)
 	proxy := mcpgateway.NewService(mcpgateway.Config{Store: gatewayStore, TokenCipher: cipher})
-	activityService, err := activity.NewService(nil, nil, nil, "Asia/Shanghai")
+	officeDB := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = officeDB.Close() })
+	officeStore := officestore.NewPostgresStore(officeDB)
+	dashboardAPI := httpapi.NewDashboardAPI(officeStore, nil, nil)
+	access := dataaccess.NewService(dataaccess.NewMemoryStore())
+	activityService, err := activity.NewService(store.NewModelUsageSnapshotStore(pool), officeStore, store.NewMCPUsagePostgresStore(pool), "Asia/Shanghai")
 	if err != nil {
 		t.Fatal(err)
 	}
 	opts := server.Options{AccountService: accountService, RBACService: rbacService, DSHAuthStore: dshauth.NewPostgresStore(pool), SessionCookieSecure: true,
+		DataAccessService:        access,
+		OfficeDashboardAPI:       dashboardAPI,
+		OfficeUserDashboardAPI:   dashboardAPI.UserHandler(officeStore, officeStore),
 		ActivityService:          activityService,
 		AgentProvisioningService: agentprovisioning.NewService(accountService, proxy),
 		ProxyGateway:             proxy, ModelGroupStore: modelGroups, ModelUpstreamStore: modelGroups, ModelCredentialCipher: cipher,
@@ -462,6 +475,86 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 			agents[0].TotalTokens == nil || *agents[0].TotalTokens != 4 {
 			t.Fatalf("unexpected DSH activity: %+v", agents)
 		}
+		activityPath := "/api/v1/app/activity"
+		dshExpectStatus(t, dshRequest(router, "GET", activityPath+"/runtime", "", "", session), 403)
+		grantView := func(userID string) {
+			t.Helper()
+			if _, err := access.Create(ctx, dataaccess.SetInput{UserID: userID, ResourceType: dataaccess.ResourceDataView,
+				ResourceID: dataaccess.ViewAgentActivity, Actions: []string{dataaccess.ActionRead}, CreatedBy: admin.Account.UserID}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		grantView(reg.Account.UserID)
+		grantView(admin.Account.UserID)
+		runtime := dshRequest(router, "GET", activityPath+"/runtime", "", "", session)
+		dshExpectStatus(t, runtime, 200)
+		var runtimeResponse struct{ Data dashboard.OfficeSnapshot }
+		if err := json.Unmarshal(runtime.Body.Bytes(), &runtimeResponse); err != nil {
+			t.Fatal(err)
+		}
+		state := runtimeResponse.Data
+		if state.Summary.TotalAgents != 1 || state.Summary.OnlineAgents != 1 || state.Summary.WorkingAgents != 0 ||
+			len(state.Agents) != 1 || state.Agents[0].AgentID != identity.Principal.AgentID {
+			t.Fatalf("unexpected DSH runtime: %+v", state)
+		}
+		stats := dshRequest(router, "GET", activityPath+"/statistics?range=7d", "", "", session)
+		dshExpectStatus(t, stats, 200)
+		var statistics struct{ Data activity.Statistics }
+		if err := json.Unmarshal(stats.Body.Bytes(), &statistics); err != nil {
+			t.Fatal(err)
+		}
+		org := statistics.Data.Organization
+		if org.ActiveEmployees != 1 || org.ActiveAgents != 1 || org.CompletedTurns != 1 ||
+			org.PlatformActivity.ActiveUsers != 0 || org.PlatformActivity.TotalUsers != 2 || org.Usage.TotalTokens < 4 ||
+			len(statistics.Data.Agents) != 1 || statistics.Data.Agents[0].Name != "DeepSeek Harness" ||
+			statistics.Data.Agents[0].SessionCount != 1 || statistics.Data.Agents[0].TurnCount != 1 {
+			t.Fatalf("unexpected DSH statistics: %+v", statistics.Data)
+		}
+		query := "?collector_id=dsh&agent_id=" + url.QueryEscape(identity.Principal.AgentID)
+		detail := dshRequest(router, "GET", activityPath+"/detail"+query+"&include_history=false", "", "", session)
+		dshExpectStatus(t, detail, 200)
+		if !strings.Contains(detail.Body.String(), `"last_assistant_message":"完成"`) {
+			t.Fatal("missing Harness turn details")
+		}
+		dshExpectStatus(t, dshRequest(router, "GET", activityPath+"/agent-usage"+query+"&range=7d", "", "", session), 200)
+		otherTokens, err := accountService.IssueTokens(ctx, admin.Account, []accounts.TokenRequest{{Audience: accounts.AudienceFrontend, ClientID: accounts.ClientWeb}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := otherTokens.Token(accounts.AudienceFrontend).Token
+		dshExpectStatus(t, dshRequest(router, "GET", activityPath+"/detail"+query, "", "", other), 404)
+		dshExpectStatus(t, dshRequest(router, "GET", activityPath+"/agent-usage"+query+"&range=7d", "", "", other), 404)
+		shanghai, err := time.LoadLocation("Asia/Shanghai")
+		if err != nil {
+			t.Fatal(err)
+		}
+		today := time.Now().In(shanghai)
+		for day := 1; day < 7; day++ {
+			at := time.Date(today.Year(), today.Month(), today.Day()-day, 12, 0, 0, 0, shanghai)
+			audit := mcpgateway.ModelProxyAuditRecord{
+				AuditID: fmt.Sprintf("history-%d", day), UserID: reg.Account.UserID, AgentID: identity.Principal.AgentID,
+				ClientType: mcpgateway.ModelActivityClientDSH, SessionID: fmt.Sprintf("session-%d", day), TurnID: "1",
+				Method: "POST", Endpoint: "/v1/chat/completions", Model: "dsh-test-model",
+				Status: mcpgateway.ModelProxyAuditSucceeded, UpstreamStatus: 200, CreatedAt: at, CompletedAt: at.Add(time.Second),
+				ResponseBody: mcpgateway.JSONMap{"events": []any{
+					map[string]any{"choices": []any{map[string]any{"index": 0, "finish_reason": "stop"}}},
+					"[DONE]",
+				}},
+			}
+			if err := gatewayStore.CreateModelProxyAuditRecord(ctx, audit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stats = dshRequest(router, "GET", activityPath+"/statistics?range=7d", "", "", session)
+		dshExpectStatus(t, stats, 200)
+		if err := json.Unmarshal(stats.Body.Bytes(), &statistics); err != nil {
+			t.Fatal(err)
+		}
+		if statistics.Data.Organization.PlatformActivity.ActiveUsers != 1 || statistics.Data.Organization.CompletedTurns != 7 ||
+			statistics.Data.IncompleteUsageRequests != 6 || statistics.Data.DataStatus["model_usage"] != "partial" ||
+			statistics.Data.Organization.Usage.TotalTokens != org.Usage.TotalTokens {
+			t.Fatalf("unexpected historical DSH statistics: %+v", statistics.Data)
+		}
 		reveal := dshRequest(router, "POST", "/api/v1/app/mcp/token/reveal", "", "", session)
 		dshExpectStatus(t, reveal, 200)
 		if key == "" || !strings.Contains(reveal.Body.String(), key) {
@@ -487,6 +580,14 @@ func TestDSHPostgresAuthorizationLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		dshExpectStatus(t, dshRequest(router, "POST", "/api/v1/auth/logout", "", "", login.Data.Token), 204)
+		runtime = dshRequest(router, "GET", activityPath+"/runtime", "", "", other)
+		dshExpectStatus(t, runtime, 200)
+		if err := json.Unmarshal(runtime.Body.Bytes(), &runtimeResponse); err != nil {
+			t.Fatal(err)
+		}
+		if runtimeResponse.Data.Summary.TotalAgents != 1 || runtimeResponse.Data.Summary.OnlineAgents != 0 {
+			t.Fatalf("unexpected DSH runtime after logout: %+v", runtimeResponse.Data)
+		}
 		dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/auth/me", "", "", session), 401)
 		dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/auth/me", "", "", login.Data.Token), 401)
 		dshExpectStatus(t, dshRequest(router, "GET", "/api/v1/auth/me", "", "", "", web), 200)

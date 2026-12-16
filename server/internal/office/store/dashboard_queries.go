@@ -94,6 +94,9 @@ func (s *PostgresStore) UserAgentDetailWithOptions(ctx context.Context, userID, 
 }
 
 func (s *PostgresStore) agentDetail(ctx context.Context, userID, collectorID, agentID string, now time.Time, options dashboard.AgentDetailOptions) (dashboard.AgentDetail, error) {
+	if collectorID == dshCollectorID {
+		return s.dshAgentDetail(ctx, userID, agentID, now)
+	}
 	agents, err := s.dashboardAgentsScoped(ctx, userID, collectorID, agentID, now)
 	if err != nil {
 		return dashboard.AgentDetail{}, err

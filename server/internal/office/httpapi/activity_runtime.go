@@ -1,12 +1,25 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"time"
 
 	"github.com/krillinai/Clawee/server/internal/office/collectorapi"
 	"github.com/krillinai/Clawee/server/internal/office/dashboard"
 )
+
+type runtimeReader interface {
+	RuntimeSnapshot(context.Context, time.Time) (dashboard.OfficeSnapshot, error)
+}
+
+func (api *DashboardAPI) runtimeSnapshot(ctx context.Context) (dashboard.OfficeSnapshot, error) {
+	now := api.receivedAt()
+	if reader, ok := api.reader.(runtimeReader); ok {
+		return reader.RuntimeSnapshot(ctx, now)
+	}
+	return api.reader.OfficeSnapshot(ctx, now)
+}
 
 // RuntimeHandler returns the organization status without conversation bodies or tool payloads.
 // Its app route requires the same data-view grant as activity statistics.
@@ -15,7 +28,7 @@ func (api *DashboardAPI) RuntimeHandler() http.Handler {
 		if !requireGet(w, r) {
 			return
 		}
-		snapshot, err := api.reader.OfficeSnapshot(r.Context(), api.receivedAt())
+		snapshot, err := api.runtimeSnapshot(r.Context())
 		if err != nil {
 			writeDashboardError(w, err)
 			return
@@ -70,7 +83,7 @@ type dshRuntimeAgent struct {
 // DSHRuntimeHandler projects the organization snapshot to the fields shown in DSH.
 func (api *DashboardAPI) DSHRuntimeHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		snapshot, err := api.reader.OfficeSnapshot(r.Context(), api.receivedAt())
+		snapshot, err := api.runtimeSnapshot(r.Context())
 		if err != nil {
 			writeDashboardError(w, err)
 			return

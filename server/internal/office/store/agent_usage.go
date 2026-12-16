@@ -11,29 +11,46 @@ import (
 func (s *PostgresStore) AgentUsage(ctx context.Context, userID, collectorID, agentID string, r activity.DateRange) (activity.AgentUsage, error) {
 	result := activity.AgentUsage{Points: []activity.AgentUsagePoint{}, MCPDistribution: []activity.MCPUsage{}, MCPStatus: "unlinked"}
 	var mcpAgentID, ownerID string
-	err := s.db.QueryRowContext(ctx, `
+	ownerQuery := `
 SELECT COALESCE(a.mcp_agent_id, ''), COALESCE(ct.user_id, '')
 FROM office_agents a
 LEFT JOIN office_collector_tokens ct ON ct.collector_id = a.collector_id
-WHERE a.collector_id = $1 AND a.agent_id = $2 AND ct.user_id = $3`, collectorID, agentID, userID).Scan(&mcpAgentID, &ownerID)
+WHERE a.collector_id = $1 AND a.agent_id = $2 AND ct.user_id = $3`
+	events := `
+WITH events AS (
+ SELECT started_at AS occurred_at, 'session' AS kind FROM office_agent_sessions WHERE collector_id = $3 AND agent_id = $4
+ UNION ALL SELECT started_at, 'turn' FROM office_agent_turns WHERE collector_id = $3 AND agent_id = $4
+ UNION ALL SELECT completed_at, 'completed' FROM office_agent_turns WHERE collector_id = $3 AND agent_id = $4 AND completed_at IS NOT NULL
+ UNION ALL SELECT started_at, 'tool' FROM office_agent_tool_calls WHERE collector_id = $3 AND agent_id = $4
+)`
+	ownerArgs := []any{collectorID, agentID, userID}
+	eventScope := collectorID
+	if collectorID == dshCollectorID {
+		ownerQuery = `
+SELECT a.agent_id, aa.user_id FROM mcp_agents a JOIN account_agents aa USING (agent_id)
+WHERE a.client_id = 'dsh' AND a.agent_id = $1 AND aa.user_id = $2`
+		ownerArgs = []any{agentID, userID}
+		events = "WITH " + dshActivityCTEs + `, events AS (
+ SELECT MIN(created_at) AS occurred_at, 'session' AS kind FROM dsh_requests
+ WHERE user_id = $3 AND agent_id = $4 AND session_id <> '' AND created_at >= $1 GROUP BY session_id
+ UNION ALL SELECT started_at, 'turn' FROM dsh_turns WHERE user_id = $3 AND agent_id = $4
+ UNION ALL SELECT ended_at, 'completed' FROM dsh_turns WHERE user_id = $3 AND agent_id = $4 AND finished_turn
+)`
+		eventScope = userID
+	}
+	err := s.db.QueryRowContext(ctx, ownerQuery, ownerArgs...).Scan(&mcpAgentID, &ownerID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, activity.ErrAgentNotFound
 	}
 	if err != nil {
 		return result, err
 	}
-	rows, err := s.db.QueryContext(ctx, `
-WITH events AS (
- SELECT started_at AS occurred_at, 'session' AS kind FROM office_agent_sessions WHERE collector_id = $3 AND agent_id = $4
- UNION ALL SELECT started_at, 'turn' FROM office_agent_turns WHERE collector_id = $3 AND agent_id = $4
- UNION ALL SELECT completed_at, 'completed' FROM office_agent_turns WHERE collector_id = $3 AND agent_id = $4 AND completed_at IS NOT NULL
- UNION ALL SELECT started_at, 'tool' FROM office_agent_tool_calls WHERE collector_id = $3 AND agent_id = $4
-)
+	rows, err := s.db.QueryContext(ctx, events+`
 SELECT date_trunc($5, occurred_at AT TIME ZONE $6) AT TIME ZONE $6,
  COUNT(*) FILTER (WHERE kind = 'session'), COUNT(*) FILTER (WHERE kind = 'turn'),
  COUNT(*) FILTER (WHERE kind = 'completed'), COUNT(*) FILTER (WHERE kind = 'tool')
 FROM events WHERE occurred_at >= $1 AND occurred_at < $2
-GROUP BY 1 ORDER BY 1`, r.Start, r.End, collectorID, agentID, r.Granularity, r.Timezone)
+GROUP BY 1 ORDER BY 1`, r.Start, r.End, eventScope, agentID, r.Granularity, r.Timezone)
 	if err != nil {
 		return result, err
 	}
