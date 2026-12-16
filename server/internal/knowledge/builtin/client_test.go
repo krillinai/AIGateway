@@ -2,10 +2,13 @@ package builtin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/krillinai/Clawee/server/internal/knowledge"
 	"github.com/krillinai/Clawee/server/internal/knowledge/provider"
@@ -27,7 +30,7 @@ func TestClientListsStableSearchTool(t *testing.T) {
 }
 
 func TestClientSearchesBoundKnowledgeBase(t *testing.T) {
-	p := &stubProvider{searchResult: provider.SearchResult{Chunks: []provider.SearchChunk{{Text: "制度内容", DocumentName: "guide.md", SourceID: "source-1"}}}}
+	p := &stubProvider{searchResult: provider.SearchResult{Chunks: []provider.SearchChunk{{Text: "制度内容", DocumentName: "guide.md", SourceID: "source-1", Section: "验收"}}}}
 	client, err := NewClient(p, knowledge.ProviderBailian)
 	if err != nil {
 		t.Fatal(err)
@@ -47,6 +50,18 @@ func TestClientSearchesBoundKnowledgeBase(t *testing.T) {
 	body, ok := result.StructuredContent.(mcpgateway.JSONMap)
 	if !ok || body["chunks"] == nil {
 		t.Fatalf("structured content = %#v", result.StructuredContent)
+	}
+	content := result.Content
+	if len(content) != 1 {
+		t.Fatalf("expected one MCP content block, got %#v", result.Content)
+	}
+	text, ok := content[0].(*mcp.TextContent)
+	wantText, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || text.Text != string(wantText) {
+		t.Fatalf("text block = %#v, want the same result as structured content", content[0])
 	}
 }
 

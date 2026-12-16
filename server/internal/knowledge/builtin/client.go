@@ -2,10 +2,13 @@ package builtin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/krillinai/Clawee/server/internal/knowledge"
 	"github.com/krillinai/Clawee/server/internal/knowledge/provider"
@@ -174,14 +177,20 @@ func (c *Client) CallTool(ctx context.Context, req mcpgateway.UpstreamCallReques
 		}
 		chunks = append(chunks, item)
 	}
+	result := mcpgateway.JSONMap{
+		"chunks":                          chunks,
+		"searched_knowledge_base_count":   len(bindings),
+		"successful_knowledge_base_count": successful,
+		"partial":                         len(failures) > 0,
+		"failures":                        failures,
+	}
+	text, err := json.Marshal(result)
+	if err != nil {
+		return mcpgateway.UpstreamCallResult{}, err
+	}
 	return mcpgateway.UpstreamCallResult{
-		StructuredContent: mcpgateway.JSONMap{
-			"chunks":                          chunks,
-			"searched_knowledge_base_count":   len(bindings),
-			"successful_knowledge_base_count": successful,
-			"partial":                         len(failures) > 0,
-			"failures":                        failures,
-		},
+		Content:           []mcp.Content{&mcp.TextContent{Text: string(text)}},
+		StructuredContent: result,
 	}, nil
 }
 
