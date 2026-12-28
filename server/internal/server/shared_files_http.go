@@ -50,7 +50,7 @@ func mountSharedFileRoutes(app, admin *gin.RouterGroup, opts Options) {
 		return
 	}
 	appFiles := app.Group("")
-	appFiles.Use(requireClaweeFileCaller())
+	appFiles.Use(requireSharedFileCaller())
 	appFiles.GET("/shared-spaces", handleAppSharedSpacesWithMetadata(opts.SharedFilesService, opts.WorkflowService))
 	appFiles.GET("/shared-files", handleAppSharedFiles(opts.SharedFilesService))
 	appFiles.GET("/shared-files/detail", handleAppSharedFileDetail(opts.SharedFilesService))
@@ -74,11 +74,10 @@ func mountSharedFileRoutes(app, admin *gin.RouterGroup, opts Options) {
 	admin.POST("/shared-files/remove", sharedFileOperationLog(opts.Logger, "delete"), requirePermission(opts.RBACService, rbac.PermissionSharedFilesDelete), handleAdminSharedFileRemove(opts.SharedFilesService))
 }
 
-func requireClaweeFileCaller() gin.HandlerFunc {
+func requireSharedFileCaller() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		principal, principalOK := currentPrincipal(c)
-		_, agentOK := currentClaweeAgent(c)
-		if bearerToken(c.Request) == "" || !principalOK || principal.ClientID != accounts.ClientClaweeAgent || principal.AgentID == "" || !agentOK {
+		principal, _ := currentPrincipal(c)
+		if !hasBoundAgentBearer(c, principal) {
 			abortAuthorizationError(c, http.StatusForbidden, "agent_forbidden", "Agent 不可用")
 			return
 		}

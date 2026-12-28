@@ -106,7 +106,7 @@ func TestWorkflowHTTPAndMCPTaskAuthorization(t *testing.T) {
 		t.Fatalf("other user's MCP task: result=%#v err=%v", result, err)
 	}
 	const ownerToken = "workflow-owner-token"
-	if err := store.RotateAccountToken(ctx, ids[0], mcpgateway.AccountToken{ID: "workflow-owner-token", UserID: ids[0], TokenHash: mcpgateway.HashToken(ownerToken), Status: mcpgateway.StatusActive, Scopes: []string{"mcp:call"}}); err != nil {
+	if err := store.RotateAccountToken(ctx, ids[0], mcpgateway.AccountToken{ID: "workflow-owner-token", UserID: ids[0], TokenHash: mcpgateway.HashToken(ownerToken), Status: mcpgateway.StatusActive, Scopes: []string{mcpgateway.AccountTokenScopeMCPCall, mcpgateway.AccountTokenScopeModelCall}}); err != nil {
 		t.Fatal(err)
 	}
 	ownerClient := mcp.NewClient(&mcp.Implementation{Name: "legacy-workflow-owner", Version: "1.0.0"}, nil)
@@ -503,12 +503,14 @@ func TestWorkflowSharedCandidatesHTTPAndMCP(t *testing.T) {
 	if response := request(http.MethodPost, "/api/v1/admin/workflow-templates/"+templateID+"/enable", "", 0, true); response.Code != http.StatusOK {
 		t.Fatalf("启用: %d %s", response.Code, response.Body.String())
 	}
+	// 模板为定义中显式列出的账号补齐姓名，角色的有效成员由实例快照验证。
+	wantTemplateNames := map[string]string{ids[0]: "共同候选", ids[2]: "共同候选"}
 	for index := range ids {
 		response := request(http.MethodGet, "/api/v1/app/workflow-templates", "", index, false)
 		var list struct {
 			Data []workflow.Template `json:"data"`
 		}
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &list) != nil || (index < 2 && (len(list.Data) != 1 || list.Data[0].UserNames[ids[0]] != "Workflow User" || list.Data[0].UserNames[ids[1]] != "Workflow User")) || (index == 2 && len(list.Data) != 0) {
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &list) != nil || (index < 2 && (len(list.Data) != 1 || !reflect.DeepEqual(list.Data[0].UserNames, wantTemplateNames))) || (index == 2 && len(list.Data) != 0) {
 			t.Fatalf("候选模板列表 %d: %d %s", index, response.Code, response.Body.String())
 		}
 		response = request(http.MethodGet, "/api/v1/app/workflow-templates/"+templateID, "", index, false)
@@ -517,7 +519,7 @@ func TestWorkflowSharedCandidatesHTTPAndMCP(t *testing.T) {
 		}
 		if index < 2 {
 			var detail struct{ Data workflow.Template `json:"data"` }
-			if json.Unmarshal(response.Body.Bytes(), &detail) != nil || detail.Data.UserNames[ids[0]] != "Workflow User" || detail.Data.UserNames[ids[1]] != "Workflow User" {
+			if json.Unmarshal(response.Body.Bytes(), &detail) != nil || !reflect.DeepEqual(detail.Data.UserNames, wantTemplateNames) {
 				t.Fatalf("候选模板负责人昵称缺失 %d: %s", index, response.Body.String())
 			}
 		}

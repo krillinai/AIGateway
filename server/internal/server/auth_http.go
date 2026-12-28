@@ -510,6 +510,12 @@ func currentBoundAgent(c *gin.Context) (mcpgateway.AgentRegistration, bool) {
 	return currentClaweeAgent(c)
 }
 
+func hasBoundAgentBearer(c *gin.Context, principal accounts.Principal) bool {
+	agent, ok := currentBoundAgent(c)
+	return ok && accounts.IsAgentClient(principal.ClientID) &&
+		principal.AgentID != "" && principal.AgentID == agent.AgentID && bearerToken(c.Request) != ""
+}
+
 func claweeAgentResponse(agent mcpgateway.AgentRegistration) gin.H {
 	return gin.H{"agent_id": agent.AgentID, "name": agent.Name}
 }

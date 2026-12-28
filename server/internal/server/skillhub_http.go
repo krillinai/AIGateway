@@ -778,13 +778,8 @@ func firstSkillFormValue(values map[string][]string, key string) string {
 
 func requireSkillUploadCaller() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		principal, principalOK := currentPrincipal(c)
-		if principalOK && principal.ClientID == accounts.ClientWeb {
-			c.Next()
-			return
-		}
-		_, agentOK := currentClaweeAgent(c)
-		if bearerToken(c.Request) == "" || !principalOK || principal.ClientID != accounts.ClientClaweeAgent || principal.AgentID == "" || !agentOK {
+		principal, _ := currentPrincipal(c)
+		if principal.ClientID != accounts.ClientWeb && !hasBoundAgentBearer(c, principal) {
 			abortAuthorizationError(c, http.StatusForbidden, "agent_forbidden", "Agent 不可用")
 			return
 		}

@@ -65,6 +65,9 @@ func (w *apiResponseWriter) Size() int     { return w.body.Len() }
 func (w *apiResponseWriter) Written() bool { return w.status != 0 }
 
 func (w *apiResponseWriter) shouldPassThrough() bool {
+	if w.passthrough {
+		return true
+	}
 	contentType := w.Header().Get("Content-Type")
 	return w.status < http.StatusBadRequest && contentType != "" && !strings.Contains(contentType, "application/json")
 }

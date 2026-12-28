@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -174,6 +176,162 @@ func TestAgentMCPCatalogReturnsAuthorizedCapabilitiesForCurrentAccount(t *testin
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated catalog status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
+}
+
+func TestAgentMCPCatalogUsesVerifiedBoundAgent(t *testing.T) {
+	ctx := context.Background()
+	accountSvc := newTestAccountService(accounts.NewMemoryStore())
+	owner, err := accountSvc.Register(ctx, accounts.RegisterRequest{
+		Email: "catalog-bound@example.com", Name: "目录用户", Password: "passw0rd!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID := owner.Account.UserID
+	store := &catalogIdentityStore{MemoryStore: mcpgateway.NewMemoryStore()}
+	for _, agent := range []mcpgateway.AgentRegistration{
+		{AgentID: "catalog-primary", ClientID: accounts.ClientClaweeAgent, Status: mcpgateway.StatusActive},
+		{AgentID: "catalog-dsh", ClientID: accounts.ClientDSH, Status: mcpgateway.StatusActive},
+		{AgentID: "catalog-clawee", ClientID: accounts.ClientClaweeAgent, Status: mcpgateway.StatusActive},
+	} {
+		if err := store.SaveAgent(ctx, agent); err != nil {
+			t.Fatal(err)
+		}
+		if err := accountSvc.BindAgent(ctx, userID, agent.AgentID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	primary, err := accountSvc.PrimaryAgentID(ctx, userID)
+	if err != nil || primary != "catalog-primary" {
+		t.Fatalf("primary=%q err=%v", primary, err)
+	}
+	if err := store.SaveUpstreamServer(ctx, mcpgateway.UpstreamServer{
+		ID: "catalog-test", Name: "Catalog", Namespace: "catalog", Transport: mcpgateway.TransportStreamableHTTP,
+		Endpoint: "http://fixture.invalid/mcp", Status: mcpgateway.StatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	schema := mcpgateway.JSONMap{"type": "object"}
+	schemaHash, err := mcpgateway.SchemaHash(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCapability(ctx, mcpgateway.Capability{
+		ID: "catalog-search", UpstreamServerID: "catalog-test", Type: mcpgateway.CapabilityTool,
+		UpstreamName: "search", ExposedName: "catalog.search", Status: mcpgateway.StatusActive,
+		InputSchema: schema, SchemaHash: schemaHash, ConfirmRequired: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveGrant(ctx, mcpgateway.AccountGrant{
+		ID: "catalog-grant", UserID: userID, CapabilityID: "catalog-search", GrantType: mcpgateway.GrantTool,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const mcpToken = "catalog-fixture-token"
+	if err := store.RotateAccountToken(ctx, userID, mcpgateway.AccountToken{
+		ID: "catalog-token-id", UserID: userID, Status: mcpgateway.StatusActive,
+		TokenHash: mcpgateway.HashToken(mcpToken), Scopes: []string{"mcp:call"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	router := newTestRouter(t, server.Options{
+		AccountService: accountSvc, ProxyGateway: testProxyGateway(store),
+		MCPAuth: server.MCPAuthOptions{Enabled: true, RequiredScopes: []string{"mcp:call"},
+			AccountService: accountSvc, AccountTokenStore: store},
+	})
+	request := func(client, agent, query string) *httptest.ResponseRecorder {
+		t.Helper()
+		tokens, err := accountSvc.IssueTokens(ctx, owner.Account, []accounts.TokenRequest{{
+			Audience: accounts.AudienceFrontend, ClientID: client, AgentID: agent,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/app/mcp/catalog"+query, nil)
+		token := tokens.Token(accounts.AudienceFrontend).Token
+		if client == accounts.ClientWeb {
+			req.AddCookie(&http.Cookie{Name: "claw_front_token", Value: token})
+		} else {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		return resp
+	}
+	for _, v := range []struct{ client, agent, expected string }{
+		{accounts.ClientWeb, "", "catalog-primary"},
+		{accounts.ClientClaweeAgent, "catalog-clawee", "catalog-clawee"},
+		{accounts.ClientDSH, "catalog-dsh", "catalog-dsh"},
+	} {
+		resp := request(v.client, v.agent, "")
+		if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"exposed_name":"catalog.search"`) {
+			t.Fatalf("%s catalog status=%d body=%s", v.client, resp.Code, resp.Body.String())
+		}
+		if store.lastAgent != v.expected {
+			t.Fatalf("%s catalog used %q, want %q", v.client, store.lastAgent, v.expected)
+		}
+	}
+	if resp := request(accounts.ClientDSH, "catalog-dsh", "?agent_id=catalog-primary"); resp.Code != http.StatusBadRequest {
+		t.Fatalf("agent override status=%d", resp.Code)
+	}
+	if resp := request(accounts.ClientDSH, "catalog-clawee", ""); resp.Code != http.StatusForbidden {
+		t.Fatalf("mismatched agent type status=%d", resp.Code)
+	}
+	mcpRequest := func(agent, path, payload string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+		req.Header.Set("Authorization", "Bearer "+mcpToken)
+		req.Header.Set("X-Claw-Agent-ID", agent)
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		return resp
+	}
+	const endpoint = "/mcp/servers/catalog-test"
+	listed := mcpRequest("catalog-dsh", endpoint, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"name":"search"`) {
+		t.Fatalf("DSH tools/list status=%d body=%s", listed.Code, listed.Body.String())
+	}
+	called := mcpRequest("catalog-dsh", endpoint, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{}}}`)
+	match := regexp.MustCompile(`"gate_id":"([^"]+)"`).FindStringSubmatch(called.Body.String())
+	if called.Code != http.StatusOK || len(match) != 2 || !strings.Contains(called.Body.String(), `"gate_required":true`) {
+		t.Fatalf("DSH tools/call status=%d body=%s", called.Code, called.Body.String())
+	}
+	gate, err := store.GetGateRequest(ctx, match[1])
+	if err != nil || gate.Status != mcpgateway.GatePending || gate.AgentID != "catalog-dsh" || gate.ResponseBody["gate_required"] != true {
+		t.Fatalf("unexpected DSH gate status=%q agent=%q err=%v", gate.Status, gate.AgentID, err)
+	}
+	statusPayload := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mcp.gate.status","arguments":{"gate_id":` +
+		strconv.Quote(gate.ID) + `}}}`
+	status := mcpRequest("catalog-dsh", "/mcp", statusPayload)
+	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), `"status":"pending"`) {
+		t.Fatalf("DSH gate status=%d body=%s", status.Code, status.Body.String())
+	}
+	other := mcpRequest("catalog-clawee", "/mcp", statusPayload)
+	if other.Code != http.StatusOK || !strings.Contains(other.Body.String(), `"isError":true`) {
+		t.Fatalf("another Agent could read DSH gate status=%d body=%s", other.Code, other.Body.String())
+	}
+	if err := store.SaveAgent(ctx, mcpgateway.AgentRegistration{
+		AgentID: "catalog-dsh", ClientID: accounts.ClientDSH, Status: mcpgateway.StatusDisabled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if resp := request(accounts.ClientDSH, "catalog-dsh", ""); resp.Code != http.StatusForbidden {
+		t.Fatalf("disabled DSH agent status=%d", resp.Code)
+	}
+}
+
+type catalogIdentityStore struct {
+	*mcpgateway.MemoryStore
+	lastAgent string
+}
+
+func (s *catalogIdentityStore) GetAgent(ctx context.Context, id string) (mcpgateway.AgentRegistration, error) {
+	s.lastAgent = id
+	return s.MemoryStore.GetAgent(ctx, id)
 }
 
 func TestAgentMCPCatalogReturnsEmptyForAccountWithoutAgents(t *testing.T) {

@@ -183,13 +183,8 @@ func handleAgentMCPCatalog(accountSvc *accounts.Service, proxyGateway *mcpgatewa
 			return
 		}
 		materializeExternalAgentsForUser(c.Request.Context(), Options{AccountService: accountSvc, ProxyGateway: proxyGateway, ModelAccessMode: modelMode}, account.UserID)
-		var agent mcpgateway.AgentRegistration
-		if principal, principalOK := currentPrincipal(c); principalOK && principal.ClientID == accounts.ClientClaweeAgent {
-			if boundAgent, boundAgentOK := currentClaweeAgent(c); boundAgentOK {
-				agent = boundAgent
-			}
-		}
-		if agent.AgentID == "" {
+		agent, bound := currentBoundAgent(c)
+		if !bound {
 			agentID, err := accountSvc.PrimaryAgentID(c.Request.Context(), account.UserID)
 			if errors.Is(err, accounts.ErrAccountAgentNotFound) {
 				c.JSON(http.StatusOK, appMCPCatalogResponse{Upstreams: []appMCPUpstreamResponse{}})

@@ -22,7 +22,7 @@ import (
 	"github.com/krillinai/Clawee/server/internal/sharedfiles"
 )
 
-func TestSharedFileCallerRequiresBearerBoundClaweeAgent(t *testing.T) {
+func TestSharedFileCallerRequiresBearerBoundAgent(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {
 		name      string
@@ -35,6 +35,9 @@ func TestSharedFileCallerRequiresBearerBoundClaweeAgent(t *testing.T) {
 		{name: "clawee without bearer", principal: accounts.Principal{ClientID: accounts.ClientClaweeAgent, AgentID: "agent_1"}, agent: true, want: http.StatusForbidden},
 		{name: "clawee without bound agent", bearer: true, principal: accounts.Principal{ClientID: accounts.ClientClaweeAgent, AgentID: "agent_1"}, want: http.StatusForbidden},
 		{name: "bound clawee bearer", bearer: true, principal: accounts.Principal{ClientID: accounts.ClientClaweeAgent, AgentID: "agent_1"}, agent: true, want: http.StatusNoContent},
+		{name: "dsh without bearer", principal: accounts.Principal{ClientID: accounts.ClientDSH, AgentID: "agent_1"}, agent: true, want: http.StatusForbidden},
+		{name: "dsh without bound agent", bearer: true, principal: accounts.Principal{ClientID: accounts.ClientDSH, AgentID: "agent_1"}, want: http.StatusForbidden},
+		{name: "bound dsh bearer", bearer: true, principal: accounts.Principal{ClientID: accounts.ClientDSH, AgentID: "agent_1"}, agent: true, want: http.StatusNoContent},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -42,11 +45,15 @@ func TestSharedFileCallerRequiresBearerBoundClaweeAgent(t *testing.T) {
 			router.Use(func(c *gin.Context) {
 				c.Set(principalContextKey, test.principal)
 				if test.agent {
-					c.Set(claweeAgentContextKey, mcpgateway.AgentRegistration{AgentID: "agent_1"})
+					key := claweeAgentContextKey
+					if test.principal.ClientID == accounts.ClientDSH {
+						key = boundAgentContextKey
+					}
+					c.Set(key, mcpgateway.AgentRegistration{AgentID: "agent_1", ClientID: test.principal.ClientID})
 				}
 				c.Next()
 			})
-			router.GET("/file", requireClaweeFileCaller(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+			router.GET("/file", requireSharedFileCaller(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 			req := httptest.NewRequest(http.MethodGet, "/file", nil)
 			if test.bearer {
 				req.Header.Set("Authorization", "Bearer token")
@@ -563,7 +570,7 @@ func TestSharedFileAppRemoveRequiresAgentAndDeleteGrant(t *testing.T) {
 		c.Set(claweeAgentContextKey, mcpgateway.AgentRegistration{AgentID: "agent_1"})
 		c.Next()
 	})
-	router.Use(requireClaweeFileCaller())
+	router.Use(requireSharedFileCaller())
 	router.POST("/remove", handleAppSharedFileRemove(service))
 	request := func(bearer bool, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/remove", strings.NewReader(body))
