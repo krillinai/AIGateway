@@ -9,24 +9,42 @@ import (
 	"github.com/krillinai/Clawee/server/internal/textutil"
 )
 
-func (s *Service) CreateSpace(ctx context.Context, name, description, operator string) (SpaceSummary, error) {
+func (s *Service) CreateSpace(ctx context.Context, name, description, operator string, settings ...SpaceSettings) (SpaceSummary, error) {
 	name, description, operator = textutil.TrimInput(name), textutil.TrimInput(description), strings.TrimSpace(operator)
 	if s == nil || s.spaces == nil || name == "" || len([]rune(name)) > 100 || len([]rune(description)) > 500 || operator == "" {
 		return SpaceSummary{}, ErrInvalidRequest
 	}
+	config := SpaceSettings{Type: SpaceTypeNormal}
+	if len(settings) > 0 {
+		config = settings[0]
+	}
+	if err := validateSpaceSettings(config); err != nil {
+		return SpaceSummary{}, err
+	}
 	now := s.clock().UTC()
 	return s.spaces.CreateSpace(ctx, Space{
-		SpaceID: newID("skillspace"), Name: name, Description: description,
+		SpaceSettings: config, SpaceID: newID("skillspace"), Name: name, Description: description,
 		CreatedBy: operator, UpdatedBy: operator, CreatedAt: now, UpdatedAt: now,
 	})
 }
 
-func (s *Service) UpdateSpace(ctx context.Context, spaceID, name, description, operator string) (SpaceSummary, error) {
+func (s *Service) UpdateSpace(ctx context.Context, spaceID, name, description, operator string, settings ...SpaceSettings) (SpaceSummary, error) {
 	spaceID, name, description, operator = strings.TrimSpace(spaceID), textutil.TrimInput(name), textutil.TrimInput(description), strings.TrimSpace(operator)
 	if s == nil || s.spaces == nil || spaceID == "" || name == "" || len([]rune(name)) > 100 || len([]rune(description)) > 500 || operator == "" {
 		return SpaceSummary{}, ErrInvalidRequest
 	}
-	return s.spaces.UpdateSpace(ctx, Space{SpaceID: spaceID, Name: name, Description: description, UpdatedBy: operator, UpdatedAt: s.clock().UTC()})
+	current, err := s.spaces.GetSpace(ctx, spaceID)
+	if err != nil {
+		return SpaceSummary{}, err
+	}
+	config := current.SpaceSettings
+	if len(settings) > 0 {
+		config = settings[0]
+	}
+	if err := validateSpaceSettings(config); err != nil {
+		return SpaceSummary{}, err
+	}
+	return s.spaces.UpdateSpace(ctx, Space{SpaceSettings: config, SpaceID: spaceID, Name: name, Description: description, UpdatedBy: operator, UpdatedAt: s.clock().UTC()})
 }
 
 func (s *Service) ListSpaces(ctx context.Context) ([]SpaceSummary, error) {
@@ -45,13 +63,14 @@ func (s *Service) ListSpacesForUser(ctx context.Context, userID string) ([]Space
 	if err != nil {
 		return nil, err
 	}
-	visible := make(map[string]bool, len(allowed))
+	visible := make(map[string]Space, len(allowed))
 	for _, space := range allowed {
-		visible[space.SpaceID] = true
+		visible[space.SpaceID] = space
 	}
 	result := make([]SpaceSummary, 0, len(spaces))
 	for _, space := range spaces {
-		if visible[space.SpaceID] {
+		if item, ok := visible[space.SpaceID]; ok {
+			space.ReviewDepartments = item.ReviewDepartments
 			result = append(result, space)
 		}
 	}
@@ -96,6 +115,13 @@ func (s *Service) MoveSkillsToSpace(ctx context.Context, skillIDs []string, targ
 			normalized = append(normalized, skillID)
 		}
 	}
+	target, err := s.GetSpace(ctx, targetSpaceID)
+	if err != nil {
+		return SkillSpaceMoveResult{}, err
+	}
+	if target.Type == SpaceTypeCompany {
+		return SkillSpaceMoveResult{}, ErrReviewDepartmentRequired
+	}
 	return s.store.MoveSkillsToSpace(ctx, normalized, targetSpaceID, s.clock().UTC())
 }
 
@@ -103,7 +129,14 @@ func (s *Service) ListAuthorizedSpaces(ctx context.Context, userID string) ([]Sp
 	if s == nil || s.spaces == nil || strings.TrimSpace(userID) == "" {
 		return nil, ErrInvalidRequest
 	}
-	return s.spaces.ListAuthorizedSpaces(ctx, strings.TrimSpace(userID))
+	items, err := s.spaces.ListAuthorizedSpaces(ctx, strings.TrimSpace(userID))
+	if err != nil {
+		return nil, err
+	}
+	if err := s.attachReviewDepartments(ctx, items); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func (s *Service) ListSpaceMembers(ctx context.Context, spaceID string) ([]SpaceMemberGrant, error) {
@@ -271,4 +304,14 @@ func earliestTime(left, right time.Time) time.Time {
 		return right
 	}
 	return left
+}
+
+func validateSpaceSettings(config SpaceSettings) error {
+	if config.Type != SpaceTypeNormal && config.Type != SpaceTypeDepartment && config.Type != SpaceTypeCompany {
+		return ErrInvalidRequest
+	}
+	if config.Type != SpaceTypeDepartment && config.HRBPUserID != "" {
+		return ErrInvalidRequest
+	}
+	return nil
 }

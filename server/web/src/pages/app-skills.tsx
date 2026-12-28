@@ -1,3 +1,4 @@
+import { SkillReviewDepartments } from "@/components/skill-review-departments";
 import { skillWorkflowStageLabels } from "@/lib/skill-ai-review-api";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PackagePlus } from "lucide-react";
@@ -52,6 +53,7 @@ function PublishedSkillList() {
   const [spaceId, setSpaceId] = useState("all");
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadSpaceId, setUploadSpaceId] = useState("");
+  const [reviewDepartmentIds, setReviewDepartmentIds] = useState<string[]>([]);
   const [version, setVersion] = useState("");
   const [changelog, setChangelog] = useState("");
   const [packageFile, setPackageFile] = useState<File | null>(null);
@@ -60,6 +62,8 @@ function PublishedSkillList() {
   const query = useQuery({ queryKey: ["app-skills"], queryFn: listPublishedSkills });
   const pendingQuery = useQuery({ queryKey: ["app-skills-own-pending"], queryFn: listOwnPendingSkillVersions });
   const spacesQuery = useQuery({ queryKey: ["app-skill-spaces"], queryFn: listAuthorizedSkillSpaces });
+  const uploadSpace = spacesQuery.data?.find(space => space.spaceId === uploadSpaceId);
+  useEffect(() => { setReviewDepartmentIds([]); }, [uploadSpaceId]);
   const writableSpaces = useMemo(
     () => (spacesQuery.data ?? []).filter((space) => space.actions.includes("write")),
     [spacesQuery.data]
@@ -75,7 +79,7 @@ function PublishedSkillList() {
   }, [uploadOpen, uploadSpaceId, writableSpaces]);
 
   const uploadMutation = useMutation({
-    mutationFn: () => uploadAppSkillVersion({ spaceId: uploadSpaceId, version, changelog, packageFile: packageFile as File }),
+    mutationFn: () => uploadAppSkillVersion({ spaceId: uploadSpaceId, ...(uploadSpace?.spaceType === "company" ? { reviewDepartmentIds } : {}), version, changelog, packageFile: packageFile as File }),
     onSuccess: (result) => {
       setUploadOpen(false);
       resetUploadForm();
@@ -108,6 +112,7 @@ function PublishedSkillList() {
   });
 
   function resetUploadForm() {
+    setReviewDepartmentIds([]);
     setUploadSpaceId("");
     setVersion("");
     setChangelog("");
@@ -130,7 +135,7 @@ function PublishedSkillList() {
 
   function submitUpload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (uploadMutation.isPending || !uploadSpaceId || !version.trim() || !packageFile) return;
+    if (uploadMutation.isPending || !uploadSpaceId || !version.trim() || !packageFile || uploadSpace?.spaceType === "company" && reviewDepartmentIds.length < 2) return;
     uploadMutation.mutate();
   }
 
@@ -181,6 +186,7 @@ function PublishedSkillList() {
                 {writableSpaces.map((space) => <option key={space.spaceId} value={space.spaceId}>{space.name}</option>)}
               </FilterSelect>
             </Field>
+            <SkillReviewDepartments space={uploadSpace} selected={reviewDepartmentIds} onChange={setReviewDepartmentIds} disabled={uploadMutation.isPending} />
             <Field>
               <FieldLabel htmlFor="app-skill-version">版本号</FieldLabel>
               <Input id="app-skill-version" aria-label="版本号" maxLength={64} required value={version} onChange={(event) => setVersion(event.target.value)} />
@@ -199,7 +205,7 @@ function PublishedSkillList() {
             {uploadMutation.isError ? <ErrorAlert error={uploadMutation.error}>上传失败：{errorMessage(uploadMutation.error)}</ErrorAlert> : null}
             <Field className="flex-wrap justify-end" orientation="horizontal">
               <Button disabled={uploadMutation.isPending} onClick={closeUpload} type="button" variant="outline">取消</Button>
-              <Button disabled={uploadMutation.isPending || !uploadSpaceId || !version.trim() || !packageFile} type="submit" variant="primary">
+              <Button disabled={uploadMutation.isPending || !uploadSpaceId || !version.trim() || !packageFile || uploadSpace?.spaceType === "company" && reviewDepartmentIds.length < 2} type="submit" variant="primary">
                 {uploadMutation.isPending ? "上传中..." : "确认上传"}
               </Button>
             </Field>

@@ -83,6 +83,9 @@ INSERT INTO data_resource_grant_audits
 	if _, err := provider.UpTo(ctx, 65); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := provider.ApplyVersion(ctx, 106, true); err != nil {
+		t.Fatal(err)
+	}
 	packageRoot := t.TempDir()
 	if err := os.WriteFile(filepath.Join(packageRoot, "version-1.zip"), []byte("角色授权下载测试"), 0600); err != nil {
 		t.Fatal(err)
@@ -297,6 +300,9 @@ WHERE target_role_id='role-1' AND resource_id='space-1' AND cardinality(after_ac
 	}
 	if userTarget != nil || !reflect.DeepEqual(before, []string{"read", "write"}) || len(after) != 0 {
 		t.Fatalf("撤销角色审计不正确: user=%v before=%v after=%v", userTarget, before, after)
+	}
+	if _, err := provider.ApplyVersion(ctx, 106, false); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := provider.DownTo(ctx, 64); err != nil {
 		t.Fatal(err)

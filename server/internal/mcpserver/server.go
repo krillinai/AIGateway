@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -124,10 +125,13 @@ func firstNonEmptyString(values ...string) string {
 }
 
 type Options struct {
-	ProxyGateway     *mcpgateway.Service
-	UpstreamServerID string
-	Workflow         *workflow.Service
-	Accounts         *accounts.Service
+	ProxyGateway         *mcpgateway.Service
+	UpstreamServerID     string
+	Workflow             *workflow.Service
+	Accounts             *accounts.Service
+	WorkflowResources    *workflow.NodeResources
+	WorkflowTaskID       string
+	WorkflowAccountToken string
 }
 
 func New(opts Options, r *http.Request) *mcp.Server {
@@ -137,7 +141,7 @@ func New(opts Options, r *http.Request) *mcp.Server {
 	)
 
 	addProxyTools(server, opts, r)
-	if opts.UpstreamServerID == "" && opts.Workflow != nil && opts.Workflow.DB != nil {
+	if opts.WorkflowResources == nil && opts.UpstreamServerID == "" && opts.Workflow != nil && opts.Workflow.DB != nil {
 		addWorkflowTools(server, opts)
 	}
 
@@ -153,11 +157,13 @@ func addProxyTools(server *mcp.Server, opts Options, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if opts.UpstreamServerID == "" {
-		addGateTools(server, proxy)
+	if opts.UpstreamServerID == "" && opts.WorkflowResources == nil {
+		addGateTools(server, proxy, Options{}, nil)
 	}
 	var tools []mcpgateway.VisibleTool
-	if opts.UpstreamServerID == "" {
+	if opts.WorkflowResources != nil {
+		tools, _, err = workflowVisibleTools(r.Context(), proxy, identity, opts.WorkflowResources)
+	} else if opts.UpstreamServerID == "" {
 		tools, err = proxy.VisibleTools(r.Context(), identity)
 	} else {
 		tools, err = proxy.VisibleToolsForUpstream(r.Context(), identity, opts.UpstreamServerID)
@@ -165,8 +171,17 @@ func addProxyTools(server *mcp.Server, opts Options, r *http.Request) {
 	if err != nil {
 		return
 	}
+	if opts.WorkflowResources != nil && len(tools) > 0 {
+		addGateTools(server, proxy, opts, tools)
+	}
 	for _, tool := range tools {
 		tool := tool
+		endpointServerID := opts.UpstreamServerID
+		var knowledgeIDs []string
+		if opts.WorkflowResources != nil {
+			endpointServerID = tool.UpstreamServerID
+			knowledgeIDs = append([]string{}, opts.WorkflowResources.KnowledgeBaseIDs...)
+		}
 		var annotations *mcp.ToolAnnotations
 		if tool.UpstreamServerID == "feedback" {
 			annotations = &mcp.ToolAnnotations{}
@@ -201,8 +216,12 @@ func addProxyTools(server *mcp.Server, opts Options, r *http.Request) {
 				}
 			}
 			exposedName := firstNonEmptyString(tool.ExposedName, tool.Name)
+			token := bearerToken(req.Extra.Header)
+			if opts.WorkflowTaskID != "" {
+				token = opts.WorkflowAccountToken
+			}
 			if req.ProtocolVersion() >= multiRoundTripProtocolVersion && req.Params.RequestState != "" {
-				return resolveMultiRoundTripConfirmation(ctx, proxy, req, identity, exposedName, opts.UpstreamServerID, args)
+				return resolveMultiRoundTripConfirmation(ctx, proxy, req, identity, exposedName, endpointServerID, args, token, opts.WorkflowTaskID)
 			}
 
 			confirmationMode := mcpgateway.ConfirmationModeAuto
@@ -215,9 +234,11 @@ func addProxyTools(server *mcp.Server, opts Options, r *http.Request) {
 				RequestID:                req.Extra.Header.Get("X-Request-ID"),
 				Identity:                 identity,
 				ExposedName:              exposedName,
-				EndpointUpstreamServerID: opts.UpstreamServerID,
+				EndpointUpstreamServerID: endpointServerID,
+				KnowledgeBaseIDs:         knowledgeIDs,
+				WorkflowTaskID:           opts.WorkflowTaskID,
 				Arguments:                args,
-				BearerToken:              bearerToken(req.Extra.Header),
+				BearerToken:              token,
 				InboundSession:           req.Session.ID(),
 				RequestHeaders:           headersToJSONMap(req.Extra.Header),
 				ConfirmationMode:         confirmationMode,
@@ -252,7 +273,7 @@ func addProxyTools(server *mcp.Server, opts Options, r *http.Request) {
 	}
 }
 
-func resolveMultiRoundTripConfirmation(ctx context.Context, proxy *mcpgateway.Service, req *mcp.CallToolRequest, identity mcpgateway.AgentIdentity, exposedName, upstreamServerID string, args mcpgateway.JSONMap) (*mcp.CallToolResult, error) {
+func resolveMultiRoundTripConfirmation(ctx context.Context, proxy *mcpgateway.Service, req *mcp.CallToolRequest, identity mcpgateway.AgentIdentity, exposedName, upstreamServerID string, args mcpgateway.JSONMap, token, taskID string) (*mcp.CallToolResult, error) {
 	gateID, ok := strings.CutPrefix(req.Params.RequestState, confirmationRequestState)
 	if !ok || strings.TrimSpace(gateID) == "" {
 		return nil, errors.New("invalid MCP confirmation request state")
@@ -280,11 +301,12 @@ func resolveMultiRoundTripConfirmation(ctx context.Context, proxy *mcpgateway.Se
 		reason = "cancelled_by_user"
 	}
 	result, err := proxy.ResolveConfirmation(ctx, mcpgateway.ConfirmationRetryRequest{
+		WorkflowTaskID:           taskID,
 		GateID:                   gateID,
 		Identity:                 identity,
 		ExposedName:              exposedName,
 		Arguments:                args,
-		BearerToken:              bearerToken(req.Extra.Header),
+		BearerToken:              token,
 		InboundSession:           req.Session.ID(),
 		EndpointUpstreamServerID: upstreamServerID,
 		RequestHeaders:           headersToJSONMap(req.Extra.Header),
@@ -354,7 +376,19 @@ func mcpToolResult(result mcpgateway.ToolCallResult) *mcp.CallToolResult {
 	}
 }
 
-func addGateTools(server *mcp.Server, proxy *mcpgateway.Service) {
+func addGateTools(server *mcp.Server, proxy *mcpgateway.Service, opts Options, scopedTools []mcpgateway.VisibleTool) {
+	lookup := func(ctx context.Context, req *mcp.CallToolRequest, identity mcpgateway.AgentIdentity, id string) (mcpgateway.GateRequest, error) {
+		gate, err := gateForIdentity(ctx, proxy, identity, id)
+		if err != nil || scopedTools == nil {
+			return gate, err
+		}
+		if mcpgateway.WorkflowGateTaskID(gate) != opts.WorkflowTaskID || gate.TokenHash != mcpgateway.HashToken(opts.WorkflowAccountToken) || !slices.ContainsFunc(scopedTools, func(tool mcpgateway.VisibleTool) bool {
+			return gate.UpstreamServerID == tool.UpstreamServerID && gate.ExposedName == tool.ExposedName
+		}) {
+			return mcpgateway.GateRequest{}, errors.New("此工作流节点不能访问该门禁")
+		}
+		return gate, nil
+	}
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "mcp.gate.status",
 		Description: "Return status for an MCP gate",
@@ -363,7 +397,7 @@ func addGateTools(server *mcp.Server, proxy *mcpgateway.Service) {
 		if err != nil {
 			return nil, nil, err
 		}
-		gate, err := gateForIdentity(ctx, proxy, identity, input.GateID)
+		gate, err := lookup(ctx, req, identity, input.GateID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -378,7 +412,7 @@ func addGateTools(server *mcp.Server, proxy *mcpgateway.Service) {
 		if err != nil {
 			return nil, nil, err
 		}
-		gate, err := gateForIdentity(ctx, proxy, identity, input.GateID)
+		gate, err := lookup(ctx, req, identity, input.GateID)
 		if err != nil {
 			return nil, nil, err
 		}

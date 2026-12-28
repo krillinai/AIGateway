@@ -7,6 +7,7 @@ import (
 )
 
 type localRequest struct {
+	ReviewDepartments           []ReviewDepartment
 	AIAttempts                  []AIReviewAttempt
 	CreatedAt                   time.Time
 	ScoringStandardVersion      string
@@ -33,7 +34,7 @@ func sameApprovers(items []Approver, ids []string) bool {
 }
 
 func localApprovalConfigured(space Space) bool {
-	return len(space.Approvers) != 0 || len(space.ApproverRoleIDs) != 0
+	return space.Type == SpaceTypeCompany || len(space.Approvers) != 0 || len(space.ApproverRoleIDs) != 0
 }
 
 func (s *MemoryStore) SetApprovalRoleLookup(lookup ApprovalRoleLookup) {
@@ -67,7 +68,7 @@ func localProgress(item *localRequest) *LocalApproval {
 	if item == nil {
 		return nil
 	}
-	result := &LocalApproval{RequestID: item.ID, ContentDigest: item.Digest, ScoringStandardVersion: item.ScoringStandardVersion, Status: item.Status, Total: len(item.Decisions), Approvers: make([]ApprovalDecision, 0, len(item.Decisions))}
+	result := &LocalApproval{ReviewDepartments: item.ReviewDepartments, RequestID: item.ID, ContentDigest: item.Digest, ScoringStandardVersion: item.ScoringStandardVersion, Status: item.Status, Total: len(item.Decisions), Approvers: make([]ApprovalDecision, 0, len(item.Decisions))}
 	result.AIReview = aiProgress(item.AIAttempts, time.Now().UTC())
 	for _, decision := range item.Decisions {
 		decision.Scores = cloneScores(decision.Scores)
@@ -125,7 +126,7 @@ func (s *MemoryStore) resetStaleLocalLocked(ctx context.Context, version *Versio
 		return nil
 	}
 	request := s.currentLocalLocked(*version, space.SpaceID)
-	if request != nil && request.Status == "approved" && sameApprovers(space.Approvers, request.UserIDs) && sameIDSet(space.ApproverRoleIDs, request.RoleIDs) && (version.Source != nil || aiAllowsHuman(request.AIAttempts, now) && localProgress(request).ScoreSummary != nil) {
+	if request != nil && request.Status == "approved" && (space.Type == SpaceTypeCompany || sameApprovers(space.Approvers, request.UserIDs) && sameIDSet(space.ApproverRoleIDs, request.RoleIDs)) && (version.Source != nil || aiAllowsHuman(request.AIAttempts, now) && localProgress(request).ScoreSummary != nil) {
 		return nil
 	}
 	resolved, err := s.resolveLocalApproversLocked(ctx, space)

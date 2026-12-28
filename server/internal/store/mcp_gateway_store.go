@@ -1183,7 +1183,7 @@ SET status = $3,
     updated_at = $8
 WHERE gate_id = $1 AND status = $2
 RETURNING gate_id, gate_type, gate_provider, trace_id, request_audit_id, execution_audit_id,
-    tenant_id, agent_id, actor_id, token_id, token_hash, capability_id, capability_type,
+	    tenant_id, agent_id, actor_id, token_id, token_hash, endpoint_type, endpoint_upstream_server_id, capability_id, capability_type,
 	    upstream_server_id, inbound_session_id, upstream_session_id, exposed_name, upstream_name,
 	    request_headers, request_body, arguments_hash, schema_hash, gate_summary, status,
 	    confirm_url, decided_by, decision_reason, decided_at, expires_at, response_headers,
@@ -1230,7 +1230,7 @@ SET status = $3,
 	completed_at = $9
 WHERE gate_id = $1 AND status = $2
 RETURNING gate_id, gate_type, gate_provider, trace_id, request_audit_id, execution_audit_id,
-	tenant_id, agent_id, actor_id, token_id, token_hash, capability_id, capability_type,
+	tenant_id, agent_id, actor_id, token_id, token_hash, endpoint_type, endpoint_upstream_server_id, capability_id, capability_type,
 		upstream_server_id, inbound_session_id, upstream_session_id, exposed_name, upstream_name,
 		request_headers, request_body, arguments_hash, schema_hash, gate_summary, status,
 		confirm_url, decided_by, decision_reason, decided_at, expires_at, response_headers,

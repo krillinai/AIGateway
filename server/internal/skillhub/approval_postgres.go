@@ -18,9 +18,12 @@ func (s *PostgresStore) SetSpaceApprovalSubjects(ctx context.Context, spaceID, p
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
-	var oldProvider, oldTemplate string
-	if err := tx.QueryRow(ctx, `SELECT approval_provider,external_approval_template_id FROM skill_spaces WHERE space_id=$1 FOR UPDATE`, spaceID).Scan(&oldProvider, &oldTemplate); err != nil {
+	var oldProvider, oldTemplate, spaceType string
+	if err := tx.QueryRow(ctx, `SELECT approval_provider,external_approval_template_id,space_type FROM skill_spaces WHERE space_id=$1 FOR UPDATE`, spaceID).Scan(&oldProvider, &oldTemplate, &spaceType); err != nil {
 		return 0, mapSpaceNotFound(err)
+	}
+	if spaceType == SpaceTypeCompany || spaceType == SpaceTypeDepartment && provider != "local" {
+		return 0, ErrInvalidRequest
 	}
 	if provider == "local" {
 		template = ""
@@ -190,7 +193,7 @@ func (s *PostgresStore) ReviewVersion(ctx context.Context, skillID, versionID, r
 		return Version{}, ErrConflict
 	}
 	var active bool
-	if err = tx.QueryRow(ctx, `SELECT status='active' AND EXISTS(SELECT 1 FROM effective_data_resource_permissions WHERE user_id=$1 AND resource_type='skill_space' AND resource_id=$2 AND action='read') FROM accounts WHERE user_id=$1 FOR SHARE`, reviewer, spaceID).Scan(&active); err != nil || !active {
+	if err = tx.QueryRow(ctx, `SELECT status='active' AND (EXISTS(SELECT 1 FROM skill_spaces WHERE space_id=$2 AND space_type='company') OR EXISTS(SELECT 1 FROM effective_data_resource_permissions WHERE user_id=$1 AND resource_type='skill_space' AND resource_id=$2 AND action='read')) FROM accounts WHERE user_id=$1 FOR SHARE`, reviewer, spaceID).Scan(&active); err != nil || !active {
 		return Version{}, ErrReviewForbidden
 	}
 	var version Version

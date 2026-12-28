@@ -368,14 +368,14 @@ describe("SkillsPage", () => {
     fireEvent.change(within(dialog).getByLabelText("空间名称"), { target: { value: "运营技能" } });
     fireEvent.change(within(dialog).getByLabelText("说明"), { target: { value: "运营团队技能" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(createSkillSpaceMock).toHaveBeenCalledWith({ name: "运营技能", description: "运营团队技能" }));
+    await waitFor(() => expect(createSkillSpaceMock).toHaveBeenCalledWith({ name: "运营技能", description: "运营团队技能", spaceType: "normal" }));
 
     fireEvent.click(await screen.findByRole("button", { name: "编辑 默认技能空间" }));
     dialog = screen.getByRole("dialog", { name: "编辑技能空间" });
     expect(within(dialog).getByLabelText("空间名称")).toHaveValue("默认技能空间");
     fireEvent.change(within(dialog).getByLabelText("空间名称"), { target: { value: "研发技能空间" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(updateSkillSpaceMock).toHaveBeenCalledWith({ spaceId: "skillspace_default", name: "研发技能空间", description: "" }));
+    await waitFor(() => expect(updateSkillSpaceMock).toHaveBeenCalledWith({ spaceId: "skillspace_default", name: "研发技能空间", description: "", spaceType: "normal" }));
   });
 
   it("keeps 云 Skill 设置 reachable inside a space", async () => {

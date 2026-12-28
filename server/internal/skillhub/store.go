@@ -8,6 +8,11 @@ import (
 )
 
 type Store interface {
+	ListTags(context.Context) ([]Tag, error)
+	SaveTag(context.Context, Tag, bool) error
+	SetSkillTags(context.Context, string, string, []string) error
+	TagsBySkill(context.Context, []string) (map[string][]Tag, error)
+	FindSkillByName(context.Context, string) (Skill, error)
 	CreateVersion(context.Context, Skill, Version, CreateVersionOptions) (Skill, Version, error)
 	ListAdmin(context.Context) ([]Skill, error)
 	ListOwnPendingVersions(context.Context, string) ([]OwnPendingVersion, error)
@@ -55,6 +60,10 @@ type RoleReviewStore interface {
 }
 
 type CreateVersionOptions struct {
+	TagIDs              []string
+	ConfirmExisting     bool
+	ReplaceTags         bool
+	ReviewDepartmentIDs []string
 	// 保留旧调用契约；创建版本不再直接发布，发布必须通过审批门禁。
 	Publish       bool
 	Resolution    string
@@ -70,6 +79,8 @@ type MemoryStore struct {
 	aiIdentityLookup      AIReviewIdentityLookup
 	approvalRoleLookup    ApprovalRoleLookup
 	mu                    sync.Mutex
+	tags                  map[string]Tag
+	skillTagIDs           map[string][]string
 	skills                map[string]Skill
 	byName                map[string]string
 	versions              map[string][]Version
@@ -84,10 +95,21 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		contributionStartedAt: now, firstApprovals: map[string]ContributionRecord{},
 		aiConfigs: map[string]AIReviewConfig{},
-		skills:    map[string]Skill{}, byName: map[string]string{}, versions: map[string][]Version{},
-		spaces: map[string]Space{DefaultSpaceID: {SpaceID: DefaultSpaceID, Name: "默认技能空间", ApprovalProvider: "local", CreatedBy: "system", UpdatedBy: "system", CreatedAt: now, UpdatedAt: now}},
+		tags:      map[string]Tag{}, skillTagIDs: map[string][]string{},
+		skills: map[string]Skill{}, byName: map[string]string{}, versions: map[string][]Version{},
+		spaces: map[string]Space{DefaultSpaceID: {SpaceSettings: SpaceSettings{Type: SpaceTypeNormal}, SpaceID: DefaultSpaceID, Name: "默认技能空间", ApprovalProvider: "local", CreatedBy: "system", UpdatedBy: "system", CreatedAt: now, UpdatedAt: now}},
 		grants: map[string]map[string]map[string]bool{}, approvals: map[string][]ApprovalInstance{}, localApprovals: map[string][]localRequest{},
 	}
+}
+
+func (s *MemoryStore) FindSkillByName(_ context.Context, name string) (Skill, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	skill, exists := s.skills[s.byName[name]]
+	if !exists {
+		return Skill{}, ErrNotFound
+	}
+	return skill, nil
 }
 
 func (s *MemoryStore) CreateVersion(ctx context.Context, proposed Skill, version Version, options CreateVersionOptions) (Skill, Version, error) {
@@ -108,6 +130,9 @@ func (s *MemoryStore) CreateVersion(ctx context.Context, proposed Skill, version
 			skill = proposed
 			newSkill = true
 		} else if skill.SpaceID != proposed.SpaceID {
+			if options.ConfirmExisting {
+				return Skill{}, Version{}, ErrConflict
+			}
 			return Skill{}, Version{}, &SkillConflictError{
 				Kind: SkillConflictExisting, SkillName: skill.Name, SpaceName: s.spaces[skill.SpaceID].Name,
 			}
@@ -126,7 +151,7 @@ func (s *MemoryStore) CreateVersion(ctx context.Context, proposed Skill, version
 		if !exists {
 			return Skill{}, Version{}, ErrNotFound
 		}
-		if options.Resolution == VersionResolutionTarget && skill.Name != proposed.Name {
+		if (options.Resolution == VersionResolutionTarget || options.ConfirmExisting) && skill.Name != proposed.Name {
 			return Skill{}, Version{}, ErrConflict
 		}
 		if options.Resolution == VersionResolutionReplace {
@@ -143,6 +168,22 @@ func (s *MemoryStore) CreateVersion(ctx context.Context, proposed Skill, version
 		return Skill{}, Version{}, ErrInvalidRequest
 	}
 
+	if (options.ConfirmExisting || options.ReplaceTags) && !s.hasAccessLocked(version.UploadedByUserID, skill.SpaceID, uploadSpaceAction(options.Origin != "admin_upload")) {
+		return Skill{}, Version{}, ErrSpaceNotFound
+	}
+	if !newSkill && options.ConfirmExisting && options.Resolution == VersionResolutionByName {
+		return Skill{}, Version{}, &ExistingSkillUploadError{SkillID: skill.SkillID, Name: skill.Name, Tags: s.skillTagsLocked(skill.SkillID)}
+	}
+	if !newSkill && len(options.TagIDs) > 0 && !options.ReplaceTags {
+		return Skill{}, Version{}, ErrTagsOnExistingSkill
+	}
+	if version.Version == "" {
+		labels := make([]string, 0, len(s.versions[skill.SkillID]))
+		for _, item := range s.versions[skill.SkillID] {
+			labels = append(labels, item.Version)
+		}
+		version.Version = nextUploadVersion(labels)
+	}
 	for _, item := range s.versions[skill.SkillID] {
 		if item.Version == version.Version {
 			return Skill{}, Version{}, &SkillConflictError{
@@ -159,9 +200,24 @@ func (s *MemoryStore) CreateVersion(ctx context.Context, proposed Skill, version
 			}
 		}
 	}
-	resolved, err := s.resolveLocalApproversLocked(ctx, s.spaces[skill.SpaceID])
+	space := s.spaces[skill.SpaceID]
+	var departments []ReviewDepartment
+	var resolved []Approver
+	var err error
+	if space.Type == SpaceTypeCompany {
+		departments, resolved, err = selectReviewDepartments(options.ReviewDepartmentIDs, s.reviewDepartmentsLocked(ctx))
+	} else if len(options.ReviewDepartmentIDs) != 0 {
+		err = ErrInvalidRequest
+	} else {
+		resolved, err = s.resolveLocalApproversLocked(ctx, space)
+	}
 	if err != nil {
 		return Skill{}, Version{}, err
+	}
+	if newSkill || options.ReplaceTags {
+		if err := s.setSkillTagsLocked(skill.SkillID, options.TagIDs); err != nil {
+			return Skill{}, Version{}, err
+		}
 	}
 	if newSkill {
 		s.skills[skill.SkillID] = skill
@@ -172,7 +228,10 @@ func (s *MemoryStore) CreateVersion(ctx context.Context, proposed Skill, version
 	version.ApprovedSpaceID, version.ReviewedBy, version.ReviewComment, version.ReviewedAt = "", "", "", nil
 	version.SkillID = skill.SkillID
 	s.versions[skill.SkillID] = append([]Version{version}, s.versions[skill.SkillID]...)
-	s.createLocalResolvedLocked(version, s.spaces[skill.SpaceID], resolved, version.CreatedAt)
+	s.createLocalResolvedLocked(version, space, resolved, version.CreatedAt)
+	if request := s.currentLocalLocked(version, skill.SpaceID); request != nil {
+		request.ReviewDepartments = departments
+	}
 	if version.Source == nil {
 		if request := s.currentLocalLocked(version, skill.SpaceID); request != nil {
 			version.ApprovalRequestID = request.ID
@@ -237,6 +296,7 @@ func (s *MemoryStore) DeleteUnpublished(_ context.Context, id string) ([]Version
 	delete(s.byName, skill.Name)
 	delete(s.versions, id)
 	delete(s.skills, id)
+	delete(s.skillTagIDs, id)
 	return versions, nil
 }
 
@@ -431,6 +491,9 @@ func (s *MemoryStore) MoveSkillsToSpace(ctx context.Context, skillIDs []string, 
 	result := SkillSpaceMoveResult{TargetSpaceID: targetSpaceID}
 	if _, exists := s.spaces[targetSpaceID]; !exists {
 		return SkillSpaceMoveResult{}, ErrSpaceNotFound
+	}
+	if s.spaces[targetSpaceID].Type == SpaceTypeCompany {
+		return SkillSpaceMoveResult{}, ErrReviewDepartmentRequired
 	}
 	needsApproval := false
 	for _, skillID := range skillIDs {

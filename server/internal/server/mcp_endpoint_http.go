@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"github.com/krillinai/Clawee/server/internal/mcpauth"
 	"github.com/krillinai/Clawee/server/internal/mcpgateway"
 	"github.com/krillinai/Clawee/server/internal/mcpserver"
+	"github.com/krillinai/Clawee/server/internal/workflow"
 )
 
 var upstreamEndpointServerIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -65,6 +67,16 @@ func mountMCPEndpoints(router *gin.Engine, opts Options) {
 	})
 	rootHandler := newMCPHandler(opts, "", "/mcp")
 	router.Any("/mcp", gin.WrapH(rootHandler))
+	if opts.MCPAuth.Enabled && opts.ProxyGateway != nil && opts.WorkflowService != nil && opts.WorkflowService.DB != nil {
+		opts.ProxyGateway.SetWorkflowGateResourceResolver(func(ctx context.Context, taskID, userID string) ([]string, []string, error) {
+			task, err := opts.WorkflowService.Task(ctx, taskID, userID, "agent")
+			if err != nil || task.Resources == nil {
+				return nil, nil, workflow.ErrForbidden
+			}
+			return task.Resources.KnowledgeBaseIDs, task.Resources.MCPServerIDs, nil
+		})
+		router.Any("/mcp/workflow/:task_id", gin.WrapH(newWorkflowMCPHandler(opts)))
+	}
 
 	registry := newUpstreamMCPHandlerRegistry(opts)
 	serve := func(c *gin.Context, serverID, endpointPath string) {
@@ -115,6 +127,42 @@ func mountMCPEndpoints(router *gin.Engine, opts Options) {
 			return
 		}
 		auth.ProtectedResourceMetadataHandler(mcpauth.ProtectedResourceMetadata(mcpAuthConfig(opts, "/mcp/knowledge"))).ServeHTTP(c.Writer, c.Request)
+	})
+}
+
+func newWorkflowMCPHandler(opts Options) http.Handler {
+	type workflowMCPContext struct {
+		id, accountToken string
+		resources        *workflow.NodeResources
+	}
+	verify := mcpauth.NewStaticTokenVerifier(mcpAuthConfig(opts, "/mcp"))
+	stream := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		scope := auth.TokenInfoFromContext(r.Context()).Extra["workflow_resources"].(workflowMCPContext)
+		return mcpserver.New(mcpserver.Options{ProxyGateway: opts.ProxyGateway, WorkflowResources: scope.resources, WorkflowTaskID: scope.id, WorkflowAccountToken: scope.accountToken}, r)
+	}, &mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
+	serve := auth.RequireBearerToken(func(ctx context.Context, token string, req *http.Request) (*auth.TokenInfo, error) {
+		taskID := strings.TrimPrefix(req.URL.Path, "/mcp/workflow/")
+		agentID, accountToken, valid := opts.ProxyGateway.OpenWorkflowCredential(token, taskID)
+		if !valid {
+			return nil, auth.ErrInvalidToken
+		}
+		request := req.Clone(ctx)
+		request.Header.Set("X-Claw-Agent-ID", agentID)
+		info, err := verify(ctx, accountToken, request)
+		if err != nil {
+			return nil, err
+		}
+		task, err := opts.WorkflowService.Task(ctx, taskID, info.UserID, "agent")
+		if err != nil || task.Resources == nil {
+			return nil, auth.ErrInvalidToken
+		}
+		info.Extra["workflow_resources"] = workflowMCPContext{id: taskID, accountToken: accountToken, resources: task.Resources}
+		return info, nil
+	}, &auth.RequireBearerTokenOptions{Scopes: opts.MCPAuth.RequiredScopes})(stream)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		serve.ServeHTTP(w, r)
 	})
 }
 

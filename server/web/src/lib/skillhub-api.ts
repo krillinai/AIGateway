@@ -4,7 +4,12 @@ import { mapSkillAIReview, type RawSkillAIReview, type SkillAIReview } from "./s
 
 type ListResponse<T> = { items: T[] };
 
+export type SkillTag = { tagId: string; name: string };
+type SkillTagResponse = { tag_id: string; name: string };
+const mapSkillTag = (item: SkillTagResponse): SkillTag => ({ tagId: item.tag_id, name: item.name });
+
 export type AdminSkill = {
+  tags?: SkillTag[];
   skillId: string;
   spaceId?: string;
   spaceName?: string;
@@ -21,6 +26,7 @@ export type SkillReviewScores = Partial<Record<"scenario_value" | "result_effect
 export type SkillScoreSummary = Required<SkillReviewScores> & { total: number };
 export type SkillReviewInput = { skillId: string; versionId: string; requestId: string; decision: "approved" | "rejected"; comment: string; scores: SkillReviewScores };
 export type LocalApproval = {
+  reviewDepartments?: SkillReviewDepartment[];
   workflowStage?: string;
   canSubmitReview?: boolean;
   canRetryAI?: boolean;
@@ -184,6 +190,7 @@ export type SkillVersionFileContent = SkillVersionFile & {
 };
 
 export type PublishedSkill = {
+  tags?: SkillTag[];
   skillId: string;
   spaceId?: string;
   spaceName?: string;
@@ -196,7 +203,14 @@ export type PublishedSkill = {
   updatedAt: string;
 };
 
+export type SkillReviewDepartment = { spaceId: string; name: string; approvers: Array<{ userId: string; name: string }>; hrbp?: { userId: string; name: string } };
+export const skillSpaceTypeLabels = { normal: "普通", department: "部门", company: "公司" } as const;
+export type SkillSpaceType = keyof typeof skillSpaceTypeLabels;
 export type SkillSpace = {
+  spaceType?: SkillSpaceType;
+  hrbpUserId?: string;
+  hrbpName?: string;
+  reviewDepartments?: SkillReviewDepartment[];
   approvalProvider?: "local" | "dingtalk";
   externalApprovalTemplateId?: string;
   approvers: Array<{ userId: string; name: string }>;
@@ -222,7 +236,7 @@ export type CloudSkillSettings = {
 };
 
 export function hasLocalSkillApproval(space: SkillSpace | undefined): boolean {
-  return Boolean(space && space.approvalProvider !== "dingtalk" && (space.approvers.length || space.approverRoleIds?.length || space.approverRoles?.length));
+  return Boolean(space && space.approvalProvider !== "dingtalk" && (space.spaceType === "company" || space.approvers.length || space.approverRoleIds?.length || space.approverRoles?.length));
 }
 
 export type SkillSpaceMember = {
@@ -251,6 +265,7 @@ export class SkillHubAPIError extends Error {
 }
 
 type AdminSkillResponse = {
+  tags?: SkillTagResponse[];
   skill_id: string;
   space_id: string;
   space_name: string;
@@ -268,7 +283,7 @@ const mapApprovalInstance = (item: ApprovalInstanceResponse | null | undefined):
 type OwnPendingVersionResponse = { local_approval?: SkillVersionResponse["local_approval"]; skill_id: string; space_id: string; name: string; version_id: string; version: string; created_at: string; approval_provider?: string; approval_instance?: ApprovalInstanceResponse | null };
 
 type SkillVersionResponse = {
-	local_approval?: { workflow_stage?: string; can_submit_review?: boolean; can_retry_ai?: boolean; ai_review?: RawSkillAIReview | null; request_id?: string; content_digest?: string; scoring_standard_version?: string; status: string; total: number; approved: number; approvers: Array<{ user_id: string; name: string; status: "pending" | "approved" | "rejected"; comment: string; decided_at: string | null; scores?: SkillReviewScores | null }>; score_summary?: SkillScoreSummary | null };
+	local_approval?: { review_departments?: SkillReviewDepartmentResponse[]; workflow_stage?: string; can_submit_review?: boolean; can_retry_ai?: boolean; ai_review?: RawSkillAIReview | null; request_id?: string; content_digest?: string; scoring_standard_version?: string; status: string; total: number; approved: number; approvers: Array<{ user_id: string; name: string; status: "pending" | "approved" | "rejected"; comment: string; decided_at: string | null; scores?: SkillReviewScores | null }>; score_summary?: SkillScoreSummary | null };
   approval_instance?: ApprovalInstanceResponse | null;
   approval_status?: "pending" | "approved" | "rejected";
   skill_name?: string;
@@ -397,6 +412,7 @@ type SkillMutationResponse = {
 };
 
 type PublishedSkillResponse = {
+  tags?: SkillTagResponse[];
   skill_id: string;
   space_id: string;
   space_name: string;
@@ -409,7 +425,12 @@ type PublishedSkillResponse = {
   updated_at: string;
 };
 
+type SkillReviewDepartmentResponse = { space_id: string; name: string; approvers: Array<{ user_id: string; name: string }>; hrbp?: { user_id: string; name: string } };
 type SkillSpaceResponse = {
+  space_type?: SkillSpaceType;
+  hrbp_user_id?: string;
+  hrbp_name?: string;
+  review_departments?: SkillReviewDepartmentResponse[];
   approval_provider?: "local" | "dingtalk";
   external_approval_template_id?: string;
   approvers?: Array<{ user_id: string; name: string }>;
@@ -454,6 +475,22 @@ type SkillSpaceMemberResponse = {
 export async function listSkills() {
   const response = await adminApi.get<ListResponse<AdminSkillResponse>>("/skills");
   return response.items.map(mapSkill);
+}
+
+export async function listSkillTags() {
+  return (await adminApi.get<ListResponse<SkillTagResponse>>("/skill-tags")).items.map(mapSkillTag);
+}
+
+export async function listAppSkillTags() {
+  return (await appApi.get<ListResponse<SkillTagResponse>>("/skill-tags")).items.map(mapSkillTag);
+}
+
+export function saveSkillTag(input: { tagId?: string; name: string }) {
+  return input.tagId ? adminApi.put("/skill-tags", { tag_id: input.tagId, name: input.name }) : adminApi.post("/skill-tags", { name: input.name });
+}
+
+export function setSkillTags(skillId: string, tagIds: string[]) {
+  return adminApi.put("/skills/tags", { skill_id: skillId, tag_ids: tagIds });
 }
 
 export async function getCloudSkillSettings(): Promise<CloudSkillSettings> {
@@ -518,7 +555,7 @@ export const getApprovalSkillPackageURL = (skillId: string, versionId: string) =
 export const listApprovalSkillVersionFiles = (skillId: string, versionId: string) => skillHubGet<ListResponse<SkillVersionFile>>(`/api/v1/app/skills/approval-version-files?skill_id=${encodeURIComponent(skillId)}&version_id=${encodeURIComponent(versionId)}`);
 export const getApprovalSkillVersionFile = (skillId: string, versionId: string, path: string) => skillHubGet<SkillVersionFileContent>(`/api/v1/app/skills/approval-version-file?skill_id=${encodeURIComponent(skillId)}&version_id=${encodeURIComponent(versionId)}&path=${encodeURIComponent(path)}`);
 
-type SkillVersionUploadInput = { skillId?: string; spaceId?: string; version: string; changelog: string; packageFile: File };
+export type SkillVersionUploadInput = { reviewDepartmentIds?: string[]; tagIds?: string[]; skillId?: string; spaceId?: string; confirmExisting?: boolean; replaceTags?: boolean; version: string; changelog: string; packageFile: File };
 
 export function deleteUnpublishedSkill(skillId: string) {
   return adminApi.delete(`/skills?skill_id=${encodeURIComponent(skillId)}`);
@@ -536,6 +573,10 @@ async function uploadSkillVersionTo(url: string, input: SkillVersionUploadInput)
   const body = new FormData();
   if (input.skillId) body.append("skill_id", input.skillId);
   if (input.spaceId) body.append("space_id", input.spaceId);
+  if (input.confirmExisting) body.append("confirm_existing", "1");
+  if (input.replaceTags) body.append("replace_tags", "1");
+  for (const id of input.tagIds ?? []) body.append("tag_ids", id);
+  for (const id of input.reviewDepartmentIds ?? []) body.append("review_department_ids", id);
   body.append("version", input.version);
   if (input.changelog) body.append("changelog", input.changelog);
   body.append("package", input.packageFile);
@@ -545,7 +586,7 @@ async function uploadSkillVersionTo(url: string, input: SkillVersionUploadInput)
     headers: { Accept: "application/json" },
     body
   });
-  if (!response.ok) throw new Error(await responseError(response, `上传失败 (${response.status})`));
+  if (!response.ok) throw await skillHubResponseError(response, `上传失败 (${response.status})`);
   return mapMutation(unwrapAPIResponse<SkillMutationResponse>(await response.json()));
 }
 
@@ -554,8 +595,8 @@ export async function listSkillSpaces() {
   return response.items.map(mapSkillSpace);
 }
 
-export async function listSkillSpaceApproverCandidates(spaceId: string) {
-  const response = await adminApi.get<ListResponse<{ user_id: string; name: string; email: string }>>(`/skill-spaces/approver-candidates?${new URLSearchParams({ space_id: spaceId })}`);
+export async function listSkillSpaceApproverCandidates(spaceId: string, hrbp = false) {
+  const response = await adminApi.get<ListResponse<{ user_id: string; name: string; email: string }>>(`/skill-spaces/approver-candidates?${new URLSearchParams({ space_id: spaceId, ...(hrbp ? { hrbp: "1" } : {}) })}`);
   return response.items.map((item) => ({ userId: item.user_id, name: item.name, email: item.email }));
 }
 
@@ -609,12 +650,12 @@ export async function listAuthorizedSkillSpaces() {
   return response.items.map(mapSkillSpace);
 }
 
-export async function createSkillSpace(input: { name: string; description: string }) {
-  return mapSkillSpace(await adminApi.post<SkillSpaceResponse>("/skill-spaces", input));
+export async function createSkillSpace(input: { name: string; description: string; spaceType?: SkillSpaceType; hrbpUserId?: string }) {
+  return mapSkillSpace(await adminApi.post<SkillSpaceResponse>("/skill-spaces", { name: input.name, description: input.description, space_type: input.spaceType, hrbp_user_id: input.hrbpUserId }));
 }
 
-export async function updateSkillSpace(input: { spaceId: string; name: string; description: string }) {
-  return mapSkillSpace(await adminApi.put<SkillSpaceResponse>("/skill-spaces", { space_id: input.spaceId, name: input.name, description: input.description }));
+export async function updateSkillSpace(input: { spaceId: string; name: string; description: string; spaceType?: SkillSpaceType; hrbpUserId?: string }) {
+  return mapSkillSpace(await adminApi.put<SkillSpaceResponse>("/skill-spaces", { space_id: input.spaceId, name: input.name, description: input.description, space_type: input.spaceType, hrbp_user_id: input.hrbpUserId }));
 }
 
 export async function listSkillSpaceMembers(spaceId: string, query = "") {
@@ -789,6 +830,7 @@ export function getSkillVersionPackageURL(skillId: string, versionId: string) {
 
 function mapSkill(item: AdminSkillResponse): AdminSkill {
   return {
+    ...(item.tags ? { tags: item.tags.map(mapSkillTag) } : {}),
     skillId: item.skill_id,
     spaceId: item.space_id,
     spaceName: item.space_name,
@@ -932,6 +974,7 @@ function mapMutation(item: SkillMutationResponse): SkillMutationResult {
 
 function mapPublishedSkill(item: PublishedSkillResponse): PublishedSkill {
   return {
+    ...(item.tags ? { tags: item.tags.map(mapSkillTag) } : {}),
     skillId: item.skill_id,
     spaceId: item.space_id,
     spaceName: item.space_name,
@@ -947,6 +990,7 @@ function mapPublishedSkill(item: PublishedSkillResponse): PublishedSkill {
 
 function mapSkillSpace(item: SkillSpaceResponse): SkillSpace {
   return {
+    spaceType: item.space_type ?? "normal", hrbpUserId: item.hrbp_user_id ?? "", hrbpName: item.hrbp_name ?? "", reviewDepartments: item.review_departments?.map(mapReviewDepartment),
     approvalProvider: item.approval_provider ?? "local",
     externalApprovalTemplateId: item.external_approval_template_id ?? "",
     approvers: (item.approvers ?? []).map((approver) => ({ userId: approver.user_id, name: approver.name })),
@@ -966,10 +1010,15 @@ function mapSkillSpace(item: SkillSpaceResponse): SkillSpace {
   };
 }
 
+function mapReviewDepartment(item: SkillReviewDepartmentResponse): SkillReviewDepartment {
+ return { spaceId: item.space_id, name: item.name, approvers: item.approvers.map(person => ({ userId: person.user_id, name: person.name })), ...(item.hrbp ? { hrbp: { userId: item.hrbp.user_id, name: item.hrbp.name } } : {}) };
+}
+
 function mapLocalApproval(item: NonNullable<SkillVersionResponse["local_approval"]>): LocalApproval {
   return {
     ...(item.ai_review == null ? {} : { aiReview: mapSkillAIReview(item.ai_review) }),
     workflowStage: item.workflow_stage,
+    reviewDepartments: item.review_departments?.map(mapReviewDepartment),
     canSubmitReview: item.can_submit_review,
     canRetryAI: item.can_retry_ai,
     ...(item.request_id === undefined ? {} : { requestId: item.request_id }),
@@ -1002,26 +1051,17 @@ async function skillHubGet<T>(url: string) {
     credentials: "include",
     headers: { Accept: "application/json" }
   });
-  if (!response.ok) {
-    const fallback = `GET ${url} failed with ${response.status}`;
-    try {
-      const body = (await response.json()) as { code?: string; error?: string | { code?: string; message?: string } };
-      const message = typeof body.error === "string" ? body.error : body.error?.message;
-      const code = typeof body.error === "object" ? body.error?.code : body.code;
-      throw new SkillHubAPIError(message?.trim() || fallback, response.status, code?.trim() || "unknown_error");
-    } catch (error) {
-      if (error instanceof SkillHubAPIError) throw error;
-      throw new SkillHubAPIError(fallback, response.status, "unknown_error");
-    }
-  }
+  if (!response.ok) throw await skillHubResponseError(response, `GET ${url} failed with ${response.status}`);
   return unwrapAPIResponse<T>(await response.json());
 }
 
-async function responseError(response: Response, fallback: string) {
+async function skillHubResponseError(response: Response, fallback: string) {
   try {
-    const body = (await response.json()) as { error?: string | { message?: string } };
-    return (typeof body.error === "string" ? body.error : body.error?.message)?.trim() || fallback;
+    const body = (await response.json()) as { code?: string; error?: string | { code?: string; message?: string } };
+    const message = typeof body.error === "string" ? body.error : body.error?.message;
+    const code = typeof body.error === "object" ? body.error?.code : body.code;
+    return new SkillHubAPIError(message?.trim() || fallback, response.status, code?.trim() || "unknown_error");
   } catch {
-    return fallback;
+    return new SkillHubAPIError(fallback, response.status, "unknown_error");
   }
 }

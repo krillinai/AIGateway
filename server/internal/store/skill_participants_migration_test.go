@@ -96,6 +96,9 @@ func TestSkillParticipantsMigrationAndAggregationOnPostgres(t *testing.T) {
 	if _, err := provider.UpTo(ctx, 77); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := provider.ApplyVersion(ctx, 106, true); err != nil {
+		t.Fatal(err)
+	}
 	service := skillhub.NewService(skillhub.Config{Store: skillhub.NewPostgresStore(pool), PackageRoot: materializeSkillPackages(t, pool)})
 	if _, err := service.SetSpaceMember(ctx, "market", "viewer", []string{skillhub.SpaceActionRead}, "system", false); err != nil {
 		t.Fatal(err)
@@ -145,6 +148,9 @@ func TestSkillParticipantsMigrationAndAggregationOnPostgres(t *testing.T) {
 				t.Fatalf("空间权限或元数据错误：%#v", item)
 			}
 		}
+	}
+	if _, err := provider.ApplyVersion(ctx, 106, false); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := provider.DownTo(ctx, 51); err != nil {
 		t.Fatal(err)

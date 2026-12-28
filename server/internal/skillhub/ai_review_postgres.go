@@ -115,7 +115,7 @@ func (s *PostgresStore) withAIReview(ctx context.Context, id, user, agent string
 	}
 	var provider string
 	var configured bool
-	if err := tx.QueryRow(ctx, `SELECT approval_provider,EXISTS(SELECT 1 FROM approval_config_approvers WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM approval_config_roles WHERE scope_type='skill_space' AND scope_id=$1) FROM skill_spaces WHERE space_id=$1 FOR SHARE`, space).Scan(&provider, &configured); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT approval_provider,space_type='company' OR EXISTS(SELECT 1 FROM approval_config_approvers WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM approval_config_roles WHERE scope_type='skill_space' AND scope_id=$1) FROM skill_spaces WHERE space_id=$1 FOR SHARE`, space).Scan(&provider, &configured); err != nil {
 		return mapNotFound(err)
 	}
 	state := &aiReviewState{}

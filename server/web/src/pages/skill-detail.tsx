@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, ChevronDown, Download, File, Folder, GitCommitHorizontal, UserRoundCheck, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Download, File, Folder, GitCommitHorizontal, Tag, UserRoundCheck, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { Link, useSearchParams } from "react-router-dom";
 import remarkGfm from "remark-gfm";
 import { SkillAIReviewAdvice, SkillAIReviewReport, SkillAIReviewStatusBadge } from "@/components/skill-ai-review-report";
+import { SkillTagBadges, SkillTagPicker } from "@/components/skill-tags";
 import { skillAIAllowsScoring, type SkillAIReview } from "@/lib/skill-ai-review-api";
 
 import {
@@ -51,6 +52,8 @@ import {
   hasLocalSkillApproval,
   listSkillVersionFiles,
   listSkillSpaces,
+  listSkillTags,
+  setSkillTags,
   publishOwnSkillVersion,
   setCurrentSkillVersion,
   reviewSkillVersion,
@@ -63,6 +66,7 @@ import {
   type LocalApproval,
   type SkillReviewInput,
   type SkillReviewScores,
+  type SkillTag,
   type SkillVersion,
   type SkillVersionFile,
   type SkillVersionSource
@@ -153,6 +157,7 @@ export function SkillApprovalProgress({ approval }: { approval: LocalApproval })
       {incomplete ? <p className="text-muted-foreground">{unscored ? "历史记录未评分" : "历史评分不完整"}</p> : null}
       {approval.scoringStandardVersion ? <p className="text-xs text-muted-foreground">评分标准：{approval.scoringStandardVersion}</p> : null}
       <Collapsible defaultOpen={!summary}>
+        {approval.reviewDepartments?.length ? <p className="text-sm text-muted-foreground">审核部门：{approval.reviewDepartments.map(department => `${department.name}${department.hrbp ? `（HRBP：${department.hrbp.name || department.hrbp.userId}）` : ""}`).join("、")}</p> : null}
         <CollapsibleTrigger asChild><Button variant="ghost" size="sm" className="group w-full justify-between"><span>评审人明细（{approval.approvers.length}）</span><ChevronDown aria-hidden="true" className="size-4 transition-transform group-data-[state=open]:rotate-180 motion-reduce:transition-none" /></Button></CollapsibleTrigger>
         <CollapsibleContent>
           <div className="grid divide-y pt-2">{approval.approvers.map((person) => <div className="grid min-w-0 gap-3 py-3" key={person.userId}>
@@ -175,6 +180,7 @@ export type SkillDetailData = {
   skill: {
     skillId: string;
     name: string;
+    tags?: SkillTag[];
     description: string;
     currentVersionId: string | null;
     updatedAt: string;
@@ -213,6 +219,7 @@ type SkillDetailViewProps = {
   loadFile: (skillId: string, versionId: string, path: string) => Promise<{ path: string; size: number; content: string }>;
   loadFiles: (skillId: string, versionId: string) => Promise<{ items: SkillVersionFile[] }>;
   management?: SkillDetailManagement;
+  onEditTags?: () => void;
   notice?: string | null;
   queryScope: string;
   showSourceEvidence?: boolean;
@@ -223,9 +230,23 @@ export function SkillDetailPage() {
   const canDownload = useAdminPermission(permissions.skillDownload);
   const canPublish = useAdminPermission(permissions.skillPublish);
   const canUnpublish = useAdminPermission(permissions.skillUnpublish);
+  const canManage = useAdminPermission(permissions.skillManage);
   const [searchParams] = useSearchParams();
   const skillId = searchParams.get("skill_id") ?? "";
   const queryClient = useQueryClient();
+  const [selectedTagIds, setSelectedTagIds] = useState<string[] | null>(null);
+  const tagsQuery = useQuery({ queryKey: ["skill-tags"], queryFn: listSkillTags, enabled: canManage && selectedTagIds !== null });
+  const tagsMutation = useMutation({
+    mutationFn: ({ target, ids }: { target: string; ids: string[] }) => setSkillTags(target, ids),
+    onSuccess: (_result, { target }) => {
+      setSelectedTagIds(null);
+      setNotice("技能标签已更新");
+      void queryClient.invalidateQueries({ queryKey: ["skill", target] });
+      void queryClient.invalidateQueries({ queryKey: ["skills"] });
+      void queryClient.invalidateQueries({ queryKey: ["app-skill", target] });
+      void queryClient.invalidateQueries({ queryKey: ["app-skills"] });
+    }
+  });
   const [publishTarget, setPublishTarget] = useState<PublishTarget | null>(null);
   const [clearOpen, setClearOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -324,6 +345,7 @@ export function SkillDetailPage() {
         backLabel="返回 Skill 列表"
         breadcrumbLabel="技能中心"
         canDownload={canDownload}
+        onEditTags={canManage ? () => { tagsMutation.reset(); setSelectedTagIds(detail.skill.tags?.map(tag => tag.tagId) ?? []); } : undefined}
         detail={detail}
         getPackageURL={getSkillVersionPackageURL}
         loadFile={getSkillVersionFile}
@@ -358,6 +380,22 @@ export function SkillDetailPage() {
         showSourceEvidence
       />
 
+      <ModalShell open={canManage && selectedTagIds !== null} title="编辑标签" onClose={() => { if (!tagsMutation.isPending) setSelectedTagIds(null); }}>
+        <form className="grid gap-4" onSubmit={event => {
+          event.preventDefault();
+          if (selectedTagIds && tagsQuery.data?.length && !tagsMutation.isPending) tagsMutation.mutate({ target: skillId, ids: selectedTagIds });
+        }}>
+          {tagsQuery.isLoading ? <LoadingState label="正在加载标签" /> : null}
+          {tagsQuery.isError ? <ErrorAlert error={tagsQuery.error}>标签加载失败</ErrorAlert> : null}
+          {tagsQuery.data?.length === 0 ? <p className="text-sm text-muted-foreground">暂无标签</p> : null}
+          <SkillTagPicker tags={tagsQuery.data ?? []} selected={selectedTagIds ?? []} onChange={setSelectedTagIds} disabled={tagsMutation.isPending} label="技能标签" />
+          {tagsMutation.isError ? <ErrorAlert error={tagsMutation.error}>{errorMessage(tagsMutation.error)}</ErrorAlert> : null}
+          <div className="flex justify-end gap-2">
+            <Button disabled={tagsMutation.isPending} onClick={() => setSelectedTagIds(null)} type="button" variant="outline">取消</Button>
+            <Button disabled={tagsMutation.isPending || !tagsQuery.data?.length} type="submit" variant="primary">保存标签</Button>
+          </div>
+        </form>
+      </ModalShell>
       <ModalShell open={Boolean(resolveTarget)} onClose={() => { if (!approvalMutation.isPending) setResolveTarget(null); }} title="核对钉钉审批申请" contextLabel={`版本 ${resolveTarget?.version ?? ""}`}>
         <FieldGroup>
           <Field><FieldLabel htmlFor="skill-approval-instance-id">已核实的审批实例 ID</FieldLabel><Input id="skill-approval-instance-id" value={providerInstanceId} onChange={(event) => setProviderInstanceId(event.target.value)} /></Field>
@@ -415,6 +453,7 @@ export function SkillDetailView({
   loadFile,
   loadFiles,
   management,
+  onEditTags,
   notice,
   queryScope,
   showSourceEvidence = false
@@ -487,9 +526,11 @@ export function SkillDetailView({
       <PageHeader
         title={detail.skill.name}
         titleAccessory={<PublicationBadge published={Boolean(detail.skill.currentVersionId)} />}
+        actions={onEditTags ? <Button variant="outline" onClick={onEditTags}><Tag data-icon="inline-start" aria-hidden="true" />编辑标签</Button> : undefined}
       >
         <p>{detail.skill.description}</p>
         <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
+          <SkillTagBadges tags={detail.skill.tags} />
           <span className="min-w-0 break-all font-mono">当前查看版本 {viewedVersion?.version ?? "-"}</span>
           <span>最近更新 {formatDateTime(detail.skill.updatedAt)}</span>
         </div>

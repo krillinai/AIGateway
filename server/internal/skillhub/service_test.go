@@ -703,11 +703,23 @@ func TestServiceRejectsCorruptedStoredVersionArchive(t *testing.T) {
 	}
 }
 
+func TestAutomaticUploadVersion(t *testing.T) {
+	service := NewService(Config{Store: NewMemoryStore(), PackageRoot: t.TempDir()})
+	data := buildTestZIP(t, []testZIPEntry{{name: "SKILL.md", body: validSkillMD("auto")}})
+	for _, expected := range []string{"1.0", "1.1"} {
+		result, err := uploadApprovedVersion(service, context.Background(), UploadVersionInput{
+			Package: bytes.NewReader(data), CreatedBy: "admin",
+		})
+		if err != nil || result.Version.Version != expected {
+			t.Fatalf("生成版本 %q，期望 %q，错误 %v", result.Version.Version, expected, err)
+		}
+	}
+}
+
 func TestServiceValidatesUploadFields(t *testing.T) {
 	service := NewService(Config{Store: NewMemoryStore(), PackageRoot: t.TempDir()})
 	data := buildTestZIP(t, []testZIPEntry{{name: "SKILL.md", body: validSkillMD("valid")}})
 	tests := []UploadVersionInput{
-		{Version: "", Package: bytes.NewReader(data), CreatedBy: "admin"},
 		{Version: "invalid!", Package: bytes.NewReader(data), CreatedBy: "admin"},
 		{Version: "1", Changelog: string(make([]rune, MaxChangelogRunes+1)), Package: bytes.NewReader(data), CreatedBy: "admin"},
 		{Version: "1", Package: nil, CreatedBy: "admin"},

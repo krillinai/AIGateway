@@ -35,14 +35,14 @@ func (s *PostgresStore) CreateVersion(ctx context.Context, proposed Skill, versi
 	}
 	defer tx.Rollback(ctx)
 	// Serialize uploads against changes to the space's approver list.
-	var lockedSpace string
+	var lockedSpace, lockedType string
 	spaceID := proposed.SpaceID
 	if options.Resolution == VersionResolutionTarget {
 		if err = tx.QueryRow(ctx, `SELECT space_id FROM skills WHERE skill_id=$1`, options.TargetSkillID).Scan(&spaceID); err != nil {
 			return Skill{}, Version{}, mapNotFound(err)
 		}
 	}
-	if err = tx.QueryRow(ctx, `SELECT space_id FROM skill_spaces WHERE space_id=$1 FOR SHARE`, spaceID).Scan(&lockedSpace); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT space_id,space_type FROM skill_spaces WHERE space_id=$1 FOR SHARE`, spaceID).Scan(&lockedSpace, &lockedType); err != nil {
 		return Skill{}, Version{}, mapSpaceNotFound(err)
 	}
 
@@ -61,6 +61,9 @@ func (s *PostgresStore) CreateVersion(ctx context.Context, proposed Skill, versi
 			return Skill{}, Version{}, err
 		}
 		if skill.SpaceID != proposed.SpaceID {
+			if options.ConfirmExisting {
+				return Skill{}, Version{}, ErrConflict
+			}
 			return Skill{}, Version{}, s.skillConflictError(ctx, tx, skill, SkillConflictExisting, "")
 		}
 	case VersionResolutionCreateOnly:
@@ -82,7 +85,7 @@ func (s *PostgresStore) CreateVersion(ctx context.Context, proposed Skill, versi
 		if err != nil {
 			return Skill{}, Version{}, mapNotFound(err)
 		}
-		if options.Resolution == VersionResolutionTarget && skill.Name != proposed.Name {
+		if (options.Resolution == VersionResolutionTarget || options.ConfirmExisting) && skill.Name != proposed.Name {
 			return Skill{}, Version{}, ErrConflict
 		}
 		if options.Resolution == VersionResolutionReplace {
@@ -104,6 +107,45 @@ func (s *PostgresStore) CreateVersion(ctx context.Context, proposed Skill, versi
 		return Skill{}, Version{}, ErrConflict
 	}
 
+	if options.ConfirmExisting || options.ReplaceTags {
+		var allowed bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM effective_data_resource_permissions WHERE resource_type='skill_space' AND resource_id=$1 AND user_id=$2 AND action=$3)`, skill.SpaceID, version.UploadedByUserID, uploadSpaceAction(options.Origin != "admin_upload")).Scan(&allowed); err != nil {
+			return Skill{}, Version{}, err
+		}
+		if !allowed {
+			return Skill{}, Version{}, ErrSpaceNotFound
+		}
+	}
+	if !newSkill && options.ConfirmExisting && options.Resolution == VersionResolutionByName {
+		tags, err := tagsBySkill(ctx, tx.Query, []string{skill.SkillID})
+		if err != nil {
+			return Skill{}, Version{}, err
+		}
+		return Skill{}, Version{}, &ExistingSkillUploadError{SkillID: skill.SkillID, Name: skill.Name, Tags: tags[skill.SkillID]}
+	}
+	if options.ReplaceTags {
+		if err := replaceSkillTags(ctx, tx, skill.SkillID, options.TagIDs); err != nil {
+			return Skill{}, Version{}, err
+		}
+	} else if len(options.TagIDs) > 0 {
+		if !newSkill {
+			return Skill{}, Version{}, ErrTagsOnExistingSkill
+		}
+		if err := insertSkillTags(ctx, tx, skill.SkillID, options.TagIDs); err != nil {
+			return Skill{}, Version{}, err
+		}
+	}
+	if version.Version == "" {
+		rows, err := tx.Query(ctx, `SELECT version FROM skill_versions WHERE skill_id=$1`, skill.SkillID)
+		if err != nil {
+			return Skill{}, Version{}, err
+		}
+		labels, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return Skill{}, Version{}, err
+		}
+		version.Version = nextUploadVersion(labels)
+	}
 	version.SkillID = skill.SkillID
 	version.SkillName, version.ApprovalStatus = proposed.Name, "pending"
 	var sourceID, sourcePath, sourceCommitSHA, sourceContentSHA256 any
@@ -119,7 +161,14 @@ func (s *PostgresStore) CreateVersion(ctx context.Context, proposed Skill, versi
 	if err != nil {
 		return Skill{}, Version{}, s.mapSkillVersionError(ctx, tx, err, skill, version.Version)
 	}
-	if err = createLocalRequest(ctx, tx, version.VersionID, skill.SpaceID, version.PackageSHA256, version.CreatedAt, &version.ApprovalRequestID); err != nil {
+	if lockedType == SpaceTypeCompany {
+		err = createCompanyLocalRequest(ctx, tx, version.VersionID, skill.SpaceID, version.PackageSHA256, options.ReviewDepartmentIDs, version.CreatedAt, &version.ApprovalRequestID)
+	} else if len(options.ReviewDepartmentIDs) != 0 {
+		err = ErrInvalidRequest
+	} else {
+		err = createLocalRequest(ctx, tx, version.VersionID, skill.SpaceID, version.PackageSHA256, version.CreatedAt, &version.ApprovalRequestID)
+	}
+	if err != nil {
 		return Skill{}, Version{}, err
 	}
 	eventType, actorKind := "skill.version_uploaded", "user"
@@ -142,6 +191,12 @@ func (s *PostgresStore) CreateVersion(ctx context.Context, proposed Skill, versi
 		skill.Description = version.Description
 	}
 	return skill, version, nil
+}
+
+func (s *PostgresStore) FindSkillByName(ctx context.Context, name string) (Skill, error) {
+	var skill Skill
+	err := scanSkill(s.pool.QueryRow(ctx, `SELECT skill_id,space_id,name,current_version_id,created_by,created_at,updated_at FROM skills WHERE name=$1`, name), &skill)
+	return skill, mapNotFound(err)
 }
 
 func (s *PostgresStore) ListAdmin(ctx context.Context) ([]Skill, error) {
@@ -183,7 +238,7 @@ JOIN effective_data_resource_permissions g ON g.resource_type='skill_space' AND 
 LEFT JOIN LATERAL (SELECT id,status,decision,provider_instance_id FROM skill_version_approval_instances WHERE version_id=v.version_id AND status<>'invalidated' ORDER BY created_at DESC,id DESC LIMIT 1) e ON TRUE
 LEFT JOIN LATERAL(SELECT * FROM approval_requests WHERE business_type='skill_version' AND action='publish' AND scope_type='skill_space' AND business_id=v.version_id AND scope_id=s.space_id AND content_digest=v.package_sha256 AND status<>'invalidated' ORDER BY created_at DESC,id DESC LIMIT 1) r ON sp.approval_provider='local'
 LEFT JOIN LATERAL(SELECT * FROM skill_ai_review_attempts WHERE request_id=r.id ORDER BY created_at DESC,attempt_id DESC LIMIT 1) ai ON true
-WHERE v.uploaded_by_user_id=$1 AND ((sp.approval_provider='local' AND v.source_id IS NULL AND s.current_version_id IS DISTINCT FROM v.version_id AND (EXISTS(SELECT 1 FROM approval_config_approvers c WHERE c.scope_type='skill_space' AND c.scope_id=s.space_id) OR EXISTS(SELECT 1 FROM approval_config_roles c WHERE c.scope_type='skill_space' AND c.scope_id=s.space_id))) OR (EXISTS(SELECT 1 FROM effective_data_resource_permissions w WHERE w.user_id=$1 AND w.resource_type='skill_space' AND w.resource_id=s.space_id AND w.action='write') AND ((sp.approval_provider='dingtalk' AND v.source_id IS NULL AND s.current_version_id IS DISTINCT FROM v.version_id) OR (sp.approval_provider='local' AND v.approval_status='pending' AND NOT EXISTS(SELECT 1 FROM approval_config_approvers ac WHERE ac.scope_type='skill_space' AND ac.scope_id=sp.space_id) AND NOT EXISTS(SELECT 1 FROM approval_config_roles ac WHERE ac.scope_type='skill_space' AND ac.scope_id=sp.space_id)))))
+WHERE v.uploaded_by_user_id=$1 AND ((sp.approval_provider='local' AND v.source_id IS NULL AND s.current_version_id IS DISTINCT FROM v.version_id AND (sp.space_type='company' OR EXISTS(SELECT 1 FROM approval_config_approvers c WHERE c.scope_type='skill_space' AND c.scope_id=s.space_id) OR EXISTS(SELECT 1 FROM approval_config_roles c WHERE c.scope_type='skill_space' AND c.scope_id=s.space_id))) OR (EXISTS(SELECT 1 FROM effective_data_resource_permissions w WHERE w.user_id=$1 AND w.resource_type='skill_space' AND w.resource_id=s.space_id AND w.action='write') AND ((sp.approval_provider='dingtalk' AND v.source_id IS NULL AND s.current_version_id IS DISTINCT FROM v.version_id) OR (sp.approval_provider='local' AND v.approval_status='pending' AND sp.space_type<>'company' AND NOT EXISTS(SELECT 1 FROM approval_config_approvers ac WHERE ac.scope_type='skill_space' AND ac.scope_id=sp.space_id) AND NOT EXISTS(SELECT 1 FROM approval_config_roles ac WHERE ac.scope_type='skill_space' AND ac.scope_id=sp.space_id)))))
 ORDER BY v.created_at DESC`, userID)
 	if err != nil {
 		return nil, err
@@ -435,7 +490,7 @@ func (s *PostgresStore) setCurrentVersion(ctx context.Context, skillID, versionI
 		return Skill{}, Version{}, ErrConflict
 	}
 	var hasApprovers bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM approval_config_approvers WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM approval_config_roles WHERE scope_type='skill_space' AND scope_id=$1)`, spaceID).Scan(&hasApprovers); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM approval_config_approvers WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM approval_config_roles WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM skill_spaces WHERE space_id=$1 AND space_type='company')`, spaceID).Scan(&hasApprovers); err != nil {
 		return Skill{}, Version{}, err
 	}
 	if provider == "dingtalk" && userID != "" {
@@ -537,9 +592,12 @@ func (s *PostgresStore) MoveSkillsToSpace(ctx context.Context, skillIDs []string
 		return SkillSpaceMoveResult{}, err
 	}
 	defer tx.Rollback(ctx)
-	var lockedSpaceID string
-	if err := tx.QueryRow(ctx, `SELECT space_id FROM skill_spaces WHERE space_id=$1 FOR SHARE`, targetSpaceID).Scan(&lockedSpaceID); err != nil {
+	var lockedSpaceID, targetType string
+	if err := tx.QueryRow(ctx, `SELECT space_id,space_type FROM skill_spaces WHERE space_id=$1 FOR SHARE`, targetSpaceID).Scan(&lockedSpaceID, &targetType); err != nil {
 		return SkillSpaceMoveResult{}, mapSpaceNotFound(err)
+	}
+	if targetType == SpaceTypeCompany {
+		return SkillSpaceMoveResult{}, ErrReviewDepartmentRequired
 	}
 	rows, err := tx.Query(ctx, `SELECT skill_id FROM skills WHERE skill_id=ANY($1) FOR UPDATE`, skillIDs)
 	if err != nil {
@@ -648,7 +706,7 @@ func (s *PostgresStore) ClearCurrentVersion(ctx context.Context, skillID string,
 		}
 		if provider == "local" {
 			var hasApprovers bool
-			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM approval_config_approvers WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM approval_config_roles WHERE scope_type='skill_space' AND scope_id=$1)`, spaceID).Scan(&hasApprovers); err != nil {
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM approval_config_approvers WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM approval_config_roles WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM skill_spaces WHERE space_id=$1 AND space_type='company')`, spaceID).Scan(&hasApprovers); err != nil {
 				return nil, err
 			}
 			if hasApprovers {

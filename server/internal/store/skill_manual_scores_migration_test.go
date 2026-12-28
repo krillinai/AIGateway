@@ -43,7 +43,7 @@ func reviewVersionForTest(service *skillhub.Service, ctx context.Context, pool *
 func manualPostgresFixture(t *testing.T) (*pgxpool.Pool, *skillhub.Service, skillhub.MutationResult, skillhub.ReviewInput) {
 	t.Helper()
 	ctx := context.Background()
-	pool, _ := skillRoleTestDatabase(t, 77)
+	pool, _ := skillRoleTestDatabase(t, 107)
 	seedSkillRoleAccounts(t, pool)
 	service := skillhub.NewService(skillhub.Config{Store: skillhub.NewPostgresStore(pool), PackageRoot: t.TempDir()})
 	space, err := service.CreateSpace(ctx, "人工评分", "", "writer")

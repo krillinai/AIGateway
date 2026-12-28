@@ -11,6 +11,9 @@ func SanitizeHeaders(headers JSONMap) JSONMap {
 	}
 	out := JSONMap{}
 	for key, value := range headers {
+		if key == workflowGateTaskKey || key == workflowGateKnowledgeKey {
+			continue
+		}
 		if isSensitiveHeader(key) {
 			out[key] = "[redacted]"
 			continue

@@ -13,6 +13,7 @@ import { WorkflowInstanceDetailPage, WorkflowInstancesPage, WorkflowTemplateEdit
 
 vi.mock("@/lib/workflow-api", () => ({
   workflowAdmin: {
+    resourceOptions: vi.fn(),
     templates: vi.fn(), template: vi.fn(), assignees: vi.fn(), roles: vi.fn(async () => ({ items: [], meta: { next_cursor: "" } })), save: vi.fn(), status: vi.fn(), start: vi.fn(), instances: vi.fn(), instance: vi.fn(), terminate: vi.fn()
   }
 }));
@@ -21,6 +22,7 @@ vi.mock("@/lib/skill-review-workflow-api", () => ({ skillReviewWorkflowApi: { de
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(workflowAdmin.resourceOptions).mockResolvedValue({ knowledge_bases: [], mcp_servers: [] });
   vi.mocked(skillReviewWorkflowApi.definition).mockResolvedValue({ id: "builtin:skill-review", name: "Skill 审批工作流", read_only: true, trigger: "upload", review_skill: "skill-review", steps: [{ name: "上传", rule: "上传触发" }, { name: "AI 评估", rule: "静态分析" }] });
   vi.mocked(skillReviewWorkflowApi.runs).mockResolvedValue({ items: [], meta: { next_cursor: "" } });
 });
@@ -63,6 +65,27 @@ describe("工作流结果文件入口", () => {
     expect(screen.queryByRole("link", { name: "result.md" })).not.toBeInTheDocument();
     expect(screen.getByText("版本 2")).toBeInTheDocument();
   });
+});
+
+it("直接保存 Agent 节点选择的知识库和 MCP 服务，审批节点不显示资源", async () => {
+  const template: WorkflowTemplate = { id: "resources", name: "采购核验", description: "", status: "draft", revision: 1, created_at: "", nodes: [
+    { node_id: "verify", order: 0, type: "agent", title: "核验", instruction: "核验", assignee_user_id: "a" },
+    { node_id: "approve", order: 1, type: "approval", title: "人工审批", instruction: "审批", assignee_user_id: "a" }
+  ] };
+  vi.mocked(workflowAdmin.template).mockResolvedValue(template);
+  vi.mocked(workflowAdmin.resourceOptions).mockResolvedValue({ knowledge_bases: [{ id: "policies", name: "采购制度" }], mcp_servers: [{ id: "erp", name: "ERP" }] });
+  vi.mocked(workflowAdmin.save).mockResolvedValue(template);
+  renderTemplates("/admin/workflow-templates/resources");
+  expect(await screen.findByText("沿用原有配置")).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "采购制度" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "ERP" }));
+  fireEvent.click(screen.getByRole("button", { name: /人工审批/ }));
+  expect(screen.queryByRole("region", { name: "可用资源" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(workflowAdmin.save).toHaveBeenCalledWith(expect.objectContaining({ nodes: [
+    expect.objectContaining({ resources: { knowledge_base_ids: ["policies"], mcp_server_ids: ["erp"] } }),
+    expect.not.objectContaining({ resources: expect.anything() })
+  ] })));
 });
 
 function renderTemplates(path = "/admin/workflow-templates", account?: Account) {

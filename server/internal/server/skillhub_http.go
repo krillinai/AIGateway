@@ -58,13 +58,15 @@ func mountSkillHubRoutes(app, admin *gin.RouterGroup, opts Options) {
 	download := handleSkillDownload(opts.SkillHubService)
 
 	app.GET("/skills", list)
+	app.GET("/skill-tags", handleSkillTagList(opts.SkillHubService, opts.RBACService))
 	app.POST("/skills/permission-check", skillRequirePermission(opts.RBACService, rbac.PermissionSkillPermissionCheck), handleSkillPermissionCheck(opts.AccountService, opts.SkillHubService))
 	app.GET("/skills/detail", detail)
 	app.GET("/skills/participant-avatar", handleSkillParticipantAvatar(opts.SkillHubService, opts.AccountService))
 	app.GET("/skills/version-files", handlePublishedSkillVersionFiles(opts.SkillHubService))
 	app.GET("/skills/version-file", handlePublishedSkillVersionFile(opts.SkillHubService))
 	app.GET("/skills/package", skillOperationLog(opts.Logger, skillActionDownload), download)
-	app.POST("/skills/versions", skillOperationLog(opts.Logger, skillActionUpload), requireSkillUploadCaller(), handleSkillUpload(opts.SkillHubService, true))
+	app.POST("/skills/versions", skillOperationLog(opts.Logger, skillActionUpload), requireSkillUploadCaller(), handleSkillUpload(opts.SkillHubService, opts.RBACService, true, false))
+	app.POST("/skills/versions/preview", requireSkillUploadCaller(), handleSkillUpload(opts.SkillHubService, opts.RBACService, true, true))
 	app.GET("/skills/own-pending-versions", handleSkillOwnPendingVersions(opts.SkillHubService))
 	app.GET("/skills/approval-detail", handleAppSkillApprovalDetail(opts.SkillHubService))
 	app.GET("/skills/approval-version-files", handleAppSkillApprovalFiles(opts.SkillHubService))
@@ -89,7 +91,14 @@ func mountSkillHubAdminRoutes(admin *gin.RouterGroup, opts Options) {
 	admin.GET("/skills/version-files", read, handleAdminSkillVersionFiles(opts.SkillHubService))
 	admin.GET("/skills/version-file", read, handleAdminSkillVersionFile(opts.SkillHubService))
 	admin.GET("/skills/version-package", skillOperationLog(opts.Logger, skillActionDownload), read, skillRequirePermission(opts.RBACService, rbac.PermissionSkillDownload), handleAdminSkillVersionPackage(opts.SkillHubService))
-	admin.POST("/skills/versions", skillOperationLog(opts.Logger, skillActionUpload), skillRequirePermission(opts.RBACService, rbac.PermissionSkillVersionUpload), handleSkillUpload(opts.SkillHubService, false))
+	manage := skillRequirePermission(opts.RBACService, rbac.PermissionSkillManage)
+	admin.GET("/skill-tags", read, handleSkillTagList(opts.SkillHubService, nil))
+	admin.POST("/skill-tags", manage, handleSkillTagSave(opts.SkillHubService, true))
+	admin.PUT("/skill-tags", manage, handleSkillTagSave(opts.SkillHubService, false))
+	admin.PUT("/skills/tags", skillOperationLog(opts.Logger, "skill_tags_update"), manage, handleSkillTagAssignments(opts.SkillHubService))
+	upload := skillRequirePermission(opts.RBACService, rbac.PermissionSkillVersionUpload)
+	admin.POST("/skills/versions", skillOperationLog(opts.Logger, skillActionUpload), upload, handleSkillUpload(opts.SkillHubService, opts.RBACService, false, false))
+	admin.POST("/skills/versions/preview", upload, handleSkillUpload(opts.SkillHubService, opts.RBACService, false, true))
 	admin.POST("/skills/versions/submit-approval", skillOperationLog(opts.Logger, "skill_approval_submit"), skillRequirePermission(opts.RBACService, rbac.PermissionSkillVersionUpload), handleSubmitSkillApproval(opts, false))
 	admin.POST("/skills/versions/sync-approval", skillOperationLog(opts.Logger, "skill_approval_sync"), skillRequirePermission(opts.RBACService, rbac.PermissionSkillPublish), handleSyncSkillApproval(opts))
 	admin.POST("/skills/versions/resolve-approval", skillOperationLog(opts.Logger, "skill_approval_resolve"), skillRequirePermission(opts.RBACService, rbac.PermissionSkillPublish), handleResolveSkillApproval(opts))
@@ -474,6 +483,9 @@ func handleSkillList(service *skillhub.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		account, _ := currentAccount(c)
 		items, err := service.ListPublishedForUser(c.Request.Context(), account.UserID, c.Query("space_id"))
+		if err == nil {
+			err = service.AttachPublishedTags(c.Request.Context(), items)
+		}
 		if err != nil {
 			skillError(c, err)
 			return
@@ -498,6 +510,9 @@ func handleSkillDetail(service *skillhub.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		account, _ := currentAccount(c)
 		item, err := service.GetPublishedForUser(c.Request.Context(), account.UserID, skillID(c))
+		if err == nil {
+			item.Tags, err = service.SkillTags(c.Request.Context(), item.SkillID)
+		}
 		if err != nil {
 			skillError(c, err)
 			return
@@ -573,6 +588,9 @@ func handleAdminSkillDetail(service *skillhub.Service) gin.HandlerFunc {
 			return
 		}
 		item, err := service.GetAdmin(c.Request.Context(), skillID(c))
+		if err == nil {
+			item.Skill.Tags, err = service.SkillTags(c.Request.Context(), item.Skill.SkillID)
+		}
 		if err != nil {
 			skillError(c, err)
 			return
@@ -662,7 +680,7 @@ func checkAdminSkillRead(c *gin.Context, service *skillhub.Service, id string) b
 	return true
 }
 
-func handleSkillUpload(service *skillhub.Service, client bool) gin.HandlerFunc {
+func handleSkillUpload(service *skillhub.Service, permissions *rbac.Service, client, preview bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, skillhub.MaxMultipartBodySize)
 		if err := c.Request.ParseMultipartForm(1 << 20); err != nil || c.Request.MultipartForm == nil {
@@ -695,14 +713,42 @@ func handleSkillUpload(service *skillhub.Service, client bool) gin.HandlerFunc {
 			abortAuthorizationError(c, http.StatusUnauthorized, "unauthorized", "未认证")
 			return
 		}
+		if preview {
+			if len(form.Value) > 1 || len(form.Value) == 1 && len(form.Value["skill_id"]) == 0 {
+				skillError(c, skillhub.ErrInvalidRequest)
+				return
+			}
+			result, err := service.PreviewUpload(c.Request.Context(), account.UserID, firstSkillFormValue(form.Value, "skill_id"), client, file, header.Size)
+			if errors.Is(err, skillhub.ErrSpaceNotFound) || errors.Is(err, skillhub.ErrNotFound) {
+				c.JSON(http.StatusForbidden, gin.H{"code": "skill_upload_target_forbidden", "error": "无法上传到该技能的所属空间，请联系管理员"})
+				return
+			}
+			if err != nil {
+				skillError(c, err)
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"name": result.Name, "match": result.Match, "can_edit_skill_tags": canManageSkillTags(c, permissions)})
+			return
+		}
 		changelog := ""
 		if values := form.Value["changelog"]; len(values) == 1 {
 			changelog = values[0]
 		}
 		input := skillhub.UploadVersionInput{
-			TargetSkillID: firstSkillFormValue(form.Value, "skill_id"),
-			SpaceID:       firstSkillFormValue(form.Value, "space_id"), Version: form.Value["version"][0], Changelog: changelog,
+			TagIDs:              form.Value["tag_ids"],
+			ConfirmExisting:     firstSkillFormValue(form.Value, "confirm_existing") == "1",
+			ReplaceTags:         firstSkillFormValue(form.Value, "replace_tags") == "1",
+			ReviewDepartmentIDs: form.Value["review_department_ids"], TargetSkillID: firstSkillFormValue(form.Value, "skill_id"),
+			SpaceID: firstSkillFormValue(form.Value, "space_id"), Version: firstSkillFormValue(form.Value, "version"), Changelog: changelog,
 			Package: file, CreatedBy: account.DisplayName(), UploadedByUserID: account.UserID,
+		}
+		if input.ReplaceTags && input.TargetSkillID == "" {
+			skillError(c, skillhub.ErrInvalidRequest)
+			return
+		}
+		if input.ReplaceTags && !canManageSkillTags(c, permissions) {
+			c.JSON(http.StatusForbidden, gin.H{"code": "skill_tag_edit_forbidden", "error": "没有编辑技能标签的权限，可保留原标签上传新版本"})
+			return
 		}
 		if client {
 			input.Origin = "app_upload"
@@ -741,8 +787,13 @@ func validSkillUploadForm(values map[string][]string, files map[string][]*multip
 	if ids, present := values["skill_id"]; present && (len(ids) != 1 || strings.TrimSpace(ids[0]) == "") {
 		return false
 	}
+	for _, key := range []string{"confirm_existing", "replace_tags"} {
+		if value, present := values[key]; present && (len(value) != 1 || value[0] != "1") {
+			return false
+		}
+	}
 	for key := range values {
-		if key != "space_id" && key != "skill_id" && key != "version" && key != "changelog" {
+		if key != "tag_ids" && key != "confirm_existing" && key != "replace_tags" && key != "review_department_ids" && key != "space_id" && key != "skill_id" && key != "version" && key != "changelog" {
 			return false
 		}
 	}
@@ -751,7 +802,7 @@ func validSkillUploadForm(values map[string][]string, files map[string][]*multip
 			return false
 		}
 	}
-	return len(values["skill_id"]) <= 1 && len(values["space_id"]) <= 1 && len(values["version"]) == 1 && len(values["changelog"]) <= 1 && len(files["package"]) == 1
+	return len(values["skill_id"]) <= 1 && len(values["space_id"]) <= 1 && len(values["version"]) <= 1 && len(values["changelog"]) <= 1 && len(files["package"]) == 1
 }
 
 func handleSkillDelete(service *skillhub.Service) gin.HandlerFunc {
@@ -1134,7 +1185,13 @@ func skillError(c *gin.Context, err error) {
 	status, code, message := http.StatusInternalServerError, "internal_error", "技能中心操作失败"
 	var pgErr *pgconn.PgError
 	var skillConflict *skillhub.SkillConflictError
+	var existingUpload *skillhub.ExistingSkillUploadError
 	switch {
+	case errors.As(err, &existingUpload):
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{
+			"code": "skill_upload_confirm_existing", "message": "已匹配到同名技能，请确认后上传新版本", "details": []any{existingUpload},
+		}})
+		return
 	case errors.As(err, &skillConflict):
 		status, code = http.StatusConflict, "conflict"
 		switch skillConflict.Kind {
@@ -1161,6 +1218,16 @@ func skillError(c *gin.Context, err error) {
 		status, code, message = http.StatusForbidden, "skill_review_forbidden", "只有所属技能空间的审批人可以审核版本"
 	case errors.Is(err, skillhub.ErrSelfPublishForbidden):
 		status, code, message = http.StatusForbidden, "skill_self_publish_forbidden", "只有上传人可以在未开启审批的空间发布该版本"
+	case errors.Is(err, skillhub.ErrTagNameConflict):
+		status, code, message = http.StatusConflict, "skill_tag_name_conflict", "标签名称已存在"
+	case errors.Is(err, skillhub.ErrTagNotFound):
+		status, code, message = http.StatusBadRequest, "skill_tag_not_found", "标签不存在，请刷新后重新选择"
+	case errors.Is(err, skillhub.ErrTagsOnExistingSkill):
+		status, code, message = http.StatusConflict, "skill_tags_on_existing_skill", "已有技能的标签不随版本更新，请取消本次选择后重新上传"
+	case errors.Is(err, skillhub.ErrReviewDepartmentRequired):
+		status, code, message = http.StatusBadRequest, "skill_review_department_required", "请选择至少两个具有有效审核人员的部门"
+	case errors.Is(err, skillhub.ErrSpaceTypeChange):
+		status, code, message = http.StatusConflict, "skill_space_type_change", "请先清空技能及审批配置，再切换公司空间类型"
 	case errors.Is(err, skillhub.ErrInvalidRequest):
 		status, code, message = http.StatusBadRequest, "invalid_request", "请求参数不合法"
 	case errors.Is(err, skillhub.ErrPackageInvalid):

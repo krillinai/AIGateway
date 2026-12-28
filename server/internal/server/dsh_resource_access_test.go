@@ -130,5 +130,28 @@ func TestDSHAgentCanUseGrantedSharedFilesAndUploadSkills(t *testing.T) {
 		if result.Version.UploadedByUserID != userID || result.Version.UploadedByAgentID != agent.AgentID {
 			t.Fatalf("upload attribution = %q / %q", result.Version.UploadedByUserID, result.Version.UploadedByAgentID)
 		}
+		packageRequest := func(path string, fields map[string]string) *httptest.ResponseRecorder {
+			body, contentType := skillUploadBody(t, fields, true)
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/app/skills/versions"+path, body)
+			request.Header.Set("Content-Type", contentType)
+			return send(request)
+		}
+		preview := packageRequest("/preview", nil)
+		if preview.Code != http.StatusOK {
+			t.Fatalf("DSH 同名预检失败 %d %s", preview.Code, preview.Body)
+		}
+		target := decodeAPIJSONResource[skillhub.UploadPreview](t, preview.Body.Bytes())
+		if target.Match == nil || target.Match.SkillID != result.Skill.SkillID {
+			t.Fatalf("预检未匹配原技能 %+v", target)
+		}
+		fields := map[string]string{"space_id": skillSpace.SpaceID, "confirm_existing": "1"}
+		if conflict := packageRequest("", fields); conflict.Code != http.StatusConflict {
+			t.Fatalf("未确认目标时应拒绝同名上传 %d %s", conflict.Code, conflict.Body)
+		}
+		fields["skill_id"] = target.Match.SkillID
+		next := packageRequest("", fields)
+		if next.Code != http.StatusCreated || decodeAPIJSONResource[skillhub.MutationResult](t, next.Body.Bytes()).Version.Version != "1.1" {
+			t.Fatalf("DSH 定向上传失败 %d %s", next.Code, next.Body)
+		}
 	})
 }

@@ -92,13 +92,59 @@ func PreparePackageRoot(root string) (string, error) {
 	return absolute, nil
 }
 
+func uploadSpaceAction(client bool) string {
+	if client {
+		return SpaceActionWrite
+	}
+	return SpaceActionRead
+}
+
+func (s *Service) PreviewUpload(ctx context.Context, userID, targetID string, client bool, reader io.ReaderAt, size int64) (UploadPreview, error) {
+	metadata, err := ValidatePackage(reader, size)
+	if err != nil {
+		return UploadPreview{}, err
+	}
+	skill, err := s.store.FindSkillByName(ctx, metadata.Name)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return UploadPreview{}, err
+	}
+	preview := UploadPreview{Name: metadata.Name}
+	if targetID != "" && skill.SkillID != targetID {
+		if skill.SkillID != "" {
+			return UploadPreview{}, ErrConflict
+		}
+		detail, err := s.store.GetAdmin(ctx, targetID)
+		if err != nil {
+			return UploadPreview{}, err
+		}
+		skill = detail.Skill
+	}
+	if skill.SkillID == "" {
+		return preview, nil
+	}
+	if err := s.spaces.CheckSpaceAccess(ctx, userID, skill.SpaceID, uploadSpaceAction(client)); err != nil {
+		return UploadPreview{}, err
+	}
+	space, err := s.GetSpace(ctx, skill.SpaceID)
+	if err != nil {
+		return UploadPreview{}, err
+	}
+	tags, err := s.SkillTags(ctx, skill.SkillID)
+	if err != nil {
+		return UploadPreview{}, err
+	}
+	preview.Match = &UploadPreviewTarget{SkillID: skill.SkillID, Name: skill.Name, SpaceID: skill.SpaceID, SpaceName: space.Name, Tags: tags}
+	return preview, nil
+}
+
 func (s *Service) UploadVersion(ctx context.Context, input UploadVersionInput) (MutationResult, error) {
 	resolution := VersionResolutionByName
 	if strings.TrimSpace(input.TargetSkillID) != "" {
 		resolution = VersionResolutionReplace
 	}
 	return s.CreateVersionFromPackage(ctx, CreateVersionInput{
-		SpaceID: input.SpaceID, Version: input.Version, Changelog: input.Changelog, Package: input.Package,
+		TagIDs: input.TagIDs, ConfirmExisting: input.ConfirmExisting, ReplaceTags: input.ReplaceTags,
+		ReviewDepartmentIDs: input.ReviewDepartmentIDs, SpaceID: input.SpaceID, Version: input.Version, Changelog: input.Changelog, Package: input.Package,
 		CreatedBy: input.CreatedBy, Resolution: resolution, TargetSkillID: input.TargetSkillID,
 		UploadedByUserID: input.UploadedByUserID, UploadedByAgentID: input.UploadedByAgentID,
 		Origin: input.Origin,
@@ -134,7 +180,9 @@ func (s *Service) CreateVersionFromPackage(ctx context.Context, input CreateVers
 	}
 	input.TargetSkillID = strings.TrimSpace(input.TargetSkillID)
 	if s == nil || s.store == nil || s.packageRoot == "" || input.Package == nil || input.CreatedBy == "" ||
-		!versionPattern.MatchString(input.Version) || len([]rune(input.Changelog)) > MaxChangelogRunes ||
+		(input.ConfirmExisting && (input.Origin == "source_sync" || (input.Resolution != VersionResolutionByName && input.Resolution != VersionResolutionReplace))) ||
+		(input.ReplaceTags && (input.Origin == "source_sync" || input.Resolution != VersionResolutionReplace)) ||
+		(input.Version != "" && !versionPattern.MatchString(input.Version) || input.Version == "" && input.Origin == "source_sync") || len([]rune(input.Changelog)) > MaxChangelogRunes ||
 		(input.Resolution != VersionResolutionByName && input.Resolution != VersionResolutionCreateOnly && input.Resolution != VersionResolutionTarget && input.Resolution != VersionResolutionReplace) ||
 		((input.Resolution == VersionResolutionTarget || input.Resolution == VersionResolutionReplace) && input.TargetSkillID == "") || !validVersionSourceEvidence(input.Source) ||
 		(input.Origin != "app_upload" && input.Origin != "admin_upload" && input.Origin != "source_sync") ||
@@ -144,6 +192,10 @@ func (s *Service) CreateVersionFromPackage(ctx context.Context, input CreateVers
 		return MutationResult{}, ErrInvalidRequest
 	}
 
+	tagIDs, err := normalizeTagIDs(input.TagIDs)
+	if err != nil {
+		return MutationResult{}, err
+	}
 	temporary, err := os.CreateTemp(s.packageRoot, ".upload-*.zip")
 	if err != nil {
 		return MutationResult{}, err
@@ -225,7 +277,8 @@ func (s *Service) CreateVersionFromPackage(ctx context.Context, input CreateVers
 		return MutationResult{}, err
 	}
 	storedSkill, storedVersion, err := s.store.CreateVersion(ctx, skill, version, CreateVersionOptions{
-		Publish: input.Publish, Resolution: input.Resolution, TargetSkillID: input.TargetSkillID, Origin: input.Origin,
+		TagIDs: tagIDs, ConfirmExisting: input.ConfirmExisting, ReplaceTags: input.ReplaceTags,
+		ReviewDepartmentIDs: input.ReviewDepartmentIDs, Publish: input.Publish, Resolution: input.Resolution, TargetSkillID: input.TargetSkillID, Origin: input.Origin,
 	})
 	if err != nil {
 		_ = os.Remove(finalPath)
@@ -277,7 +330,7 @@ func (s *Service) ListAdminForUser(ctx context.Context, userID string) ([]Skill,
 			result = append(result, item)
 		}
 	}
-	return result, nil
+	return result, s.attachAdminTags(ctx, result)
 }
 
 func (s *Service) ListOwnPendingVersions(ctx context.Context, userID string) ([]OwnPendingVersion, error) {

@@ -50,7 +50,7 @@ func TestPostgresCreateSpaceGrantsCreatorAtomically(t *testing.T) {
 		mock := newPGXMock(t)
 		store := NewPostgresStore(mock)
 		mock.ExpectBegin()
-		mock.ExpectExec(`INSERT INTO skill_spaces`).WithArgs(space.SpaceID, space.Name, space.Description, space.CreatedBy, space.UpdatedBy, now, now).WillReturnResult(pgxmock.NewResult("INSERT", 1))
+		mock.ExpectExec(`INSERT INTO skill_spaces`).WithArgs(space.SpaceID, space.Name, space.Description, space.CreatedBy, space.UpdatedBy, now, now, "normal", nil).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 		mock.ExpectExec(`INSERT INTO data_resource_grants`).WithArgs(pgxmock.AnyArg(), "creator", space.SpaceID, SpaceActionRead, "creator", now).WillReturnResult(pgxmock.NewResult("INSERT", 1))
 		write := mock.ExpectExec(`INSERT INTO data_resource_grants`).WithArgs(pgxmock.AnyArg(), "creator", space.SpaceID, SpaceActionWrite, "creator", now)
 		if failGrant {
@@ -61,8 +61,8 @@ func TestPostgresCreateSpaceGrantsCreatorAtomically(t *testing.T) {
 			mock.ExpectCommit()
 			mock.ExpectQuery(`SELECT sp.space_id`).WithArgs(space.SpaceID).WillReturnRows(pgxmock.NewRows([]string{
 				"space_id", "name", "description", "created_by", "updated_by", "created_at", "updated_at",
-				"member_count", "skill_count", "published_count", "approvers", "approval_provider", "external_approval_template_id", "approver_roles",
-			}).AddRow(space.SpaceID, space.Name, space.Description, space.CreatedBy, space.UpdatedBy, now, now, 1, 0, 0, []byte("[]"), "local", "", []byte("[]")))
+				"member_count", "skill_count", "published_count", "approvers", "approval_provider", "external_approval_template_id", "approver_roles", "space_type", "hrbp_user_id", "hrbp_name",
+			}).AddRow(space.SpaceID, space.Name, space.Description, space.CreatedBy, space.UpdatedBy, now, now, 1, 0, 0, []byte("[]"), "local", "", []byte("[]"), "normal", "", ""))
 		}
 		created, err := store.CreateSpace(context.Background(), space)
 		if failGrant {
@@ -262,7 +262,7 @@ func TestPostgresStoreCreateVersionMapsMissingSpace(t *testing.T) {
 	version := Version{VersionID: "version-1", Version: "1.0", CreatedAt: now}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT space_id FROM skill_spaces`).WithArgs(skill.SpaceID).WillReturnError(pgx.ErrNoRows)
+	mock.ExpectQuery(`SELECT space_id,space_type FROM skill_spaces`).WithArgs(skill.SpaceID).WillReturnError(pgx.ErrNoRows)
 	mock.ExpectRollback()
 
 	if _, _, err := store.CreateVersion(context.Background(), skill, version, CreateVersionOptions{Resolution: VersionResolutionByName, Origin: "admin_upload"}); !errors.Is(err, ErrSpaceNotFound) {
@@ -330,8 +330,8 @@ func TestPostgresStoreMovesSkillsToSpaceAtomically(t *testing.T) {
 	skillIDs := []string{"skill-1", "skill-2"}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT space_id FROM skill_spaces`).WithArgs("skillspace-target").
-		WillReturnRows(pgxmock.NewRows([]string{"space_id"}).AddRow("skillspace-target"))
+	mock.ExpectQuery(`SELECT space_id,space_type FROM skill_spaces`).WithArgs("skillspace-target").
+		WillReturnRows(pgxmock.NewRows([]string{"space_id", "space_type"}).AddRow("skillspace-target", SpaceTypeNormal))
 	mock.ExpectQuery(`SELECT skill_id FROM skills`).WithArgs(skillIDs).
 		WillReturnRows(pgxmock.NewRows([]string{"skill_id"}).AddRow("skill-1").AddRow("skill-2"))
 	mock.ExpectQuery(`SELECT EXISTS\(SELECT 1 FROM skill_version_approval_instances`).WithArgs(skillIDs, "skillspace-target").WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
@@ -354,14 +354,26 @@ func TestPostgresStoreMoveSkillsToSpaceRollsBackWhenSkillIsMissing(t *testing.T)
 	skillIDs := []string{"skill-1", "skill-missing"}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT space_id FROM skill_spaces`).WithArgs("skillspace-target").
-		WillReturnRows(pgxmock.NewRows([]string{"space_id"}).AddRow("skillspace-target"))
+	mock.ExpectQuery(`SELECT space_id,space_type FROM skill_spaces`).WithArgs("skillspace-target").
+		WillReturnRows(pgxmock.NewRows([]string{"space_id", "space_type"}).AddRow("skillspace-target", SpaceTypeNormal))
 	mock.ExpectQuery(`SELECT skill_id FROM skills`).WithArgs(skillIDs).
 		WillReturnRows(pgxmock.NewRows([]string{"skill_id"}).AddRow("skill-1"))
 	mock.ExpectRollback()
 
 	if _, err := store.MoveSkillsToSpace(context.Background(), skillIDs, "skillspace-target", time.Now()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("MoveSkillsToSpace() error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPostgresStoreMoveRejectsCompanyWithinTransaction(t *testing.T) {
+	mock := newPGXMock(t)
+	store := NewPostgresStore(mock)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT space_id,space_type FROM skill_spaces`).WithArgs("company").
+		WillReturnRows(pgxmock.NewRows([]string{"space_id", "space_type"}).AddRow("company", SpaceTypeCompany))
+	mock.ExpectRollback()
+	if _, err := store.MoveSkillsToSpace(context.Background(), []string{"skill-1"}, "company", time.Now()); !errors.Is(err, ErrReviewDepartmentRequired) {
+		t.Fatalf("公司空间移动未拒绝: %v", err)
 	}
 }
 
@@ -409,10 +421,10 @@ func TestPostgresStoreListsAdminAndPublishedSkills(t *testing.T) {
 		WillReturnRows(adminSkillRows().AddRow("skill-1", DefaultSpaceID, "默认技能空间", "code-review", "description", current, "admin", now, now, "version-2", "2.0", "pending", "writer-id", "sha").
 			AddRow("skill-2", DefaultSpaceID, "默认技能空间", "other-skill", "description", nil, "admin", now, now, "version-3", "1.0", "pending", "writer-id", "other-sha"))
 	mock.ExpectQuery(`SELECT r.id,r.business_id,r.scope_id,r.content_digest`).WithArgs([]string{"version-2", "version-3"}).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "business_id", "scope_id", "content_digest", "status", "user_id", "name", "status", "comment", "decided_at", "scoring_standard_version", "scenario_value", "result_effectiveness", "ease_of_use", "reuse_value"}).
-			AddRow("old-request", "version-2", "other-space", "sha", "approved", "old-reviewer", "旧审批人", "approved", "", nil, "", nil, nil, nil, nil).
-			AddRow("request-1", "version-2", DefaultSpaceID, "sha", "pending", "reviewer", "审核员", "approved", "同意", nil, "manual-v1", &score, &score, &score, &score).
-			AddRow("request-1", "version-2", DefaultSpaceID, "sha", "pending", "second", "另一审批人", "pending", "", nil, "manual-v1", nil, nil, nil, nil))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "business_id", "scope_id", "content_digest", "status", "user_id", "name", "status", "comment", "decided_at", "scoring_standard_version", "scenario_value", "result_effectiveness", "ease_of_use", "reuse_value", "review_departments"}).
+			AddRow("old-request", "version-2", "other-space", "sha", "approved", "old-reviewer", "旧审批人", "approved", "", nil, "", nil, nil, nil, nil, []byte("[]")).
+			AddRow("request-1", "version-2", DefaultSpaceID, "sha", "pending", "reviewer", "审核员", "approved", "同意", nil, "manual-v1", &score, &score, &score, &score, []byte("[]")).
+			AddRow("request-1", "version-2", DefaultSpaceID, "sha", "pending", "second", "另一审批人", "pending", "", nil, "manual-v1", nil, nil, nil, nil, []byte("[]")))
 	expectEmptyAIAttempts(mock, "request-1")
 	adminItems, err := store.ListAdmin(context.Background())
 	if err != nil || len(adminItems) != 2 || adminItems[0].CurrentVersionID == nil {
@@ -627,7 +639,7 @@ func newPGXMock(t *testing.T) pgxmock.PgxPoolIface {
 }
 
 func expectSpaceLock(mock pgxmock.PgxPoolIface, spaceID string) {
-	mock.ExpectQuery(`SELECT space_id FROM skill_spaces WHERE space_id=\$1 FOR SHARE`).WithArgs(spaceID).WillReturnRows(pgxmock.NewRows([]string{"space_id"}).AddRow(spaceID))
+	mock.ExpectQuery(`SELECT space_id,space_type FROM skill_spaces WHERE space_id=\$1 FOR SHARE`).WithArgs(spaceID).WillReturnRows(pgxmock.NewRows([]string{"space_id", "space_type"}).AddRow(spaceID, "normal"))
 }
 
 func expectLocalInsert(mock pgxmock.PgxPoolIface, versionID, spaceID, digest string, now time.Time) {

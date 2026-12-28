@@ -17,6 +17,13 @@ func (s *Service) SetSpaceApprovalSubjects(ctx context.Context, spaceID, provide
 	if !ok || strings.TrimSpace(spaceID) == "" || strings.TrimSpace(operator) == "" || (provider != "local" && provider != "dingtalk") || provider == "dingtalk" && (template == "" || len(template) > 128 || len(userIDs) != 0 || len(roleIDs) != 0) {
 		return 0, ErrInvalidRequest
 	}
+	space, err := s.GetSpace(ctx, spaceID)
+	if err != nil {
+		return 0, err
+	}
+	if space.Type == SpaceTypeCompany || space.Type == SpaceTypeDepartment && provider != "local" {
+		return 0, ErrInvalidRequest
+	}
 	for _, ids := range [][]string{userIDs, roleIDs} {
 		seen := map[string]bool{}
 		for _, id := range ids {
@@ -41,7 +48,7 @@ func (s *Service) SetSpaceApprover(ctx context.Context, spaceID, userID, operato
 	if err != nil {
 		return err
 	}
-	if space.ApprovalProvider != "local" {
+	if space.Type == SpaceTypeCompany || space.ApprovalProvider != "local" {
 		return ErrReviewForbidden
 	}
 	ids := []string{}
@@ -86,6 +93,9 @@ func (s *MemoryStore) SetSpaceApprovalSubjects(ctx context.Context, spaceID, pro
 	}
 	if provider == "local" {
 		template = ""
+	}
+	if space.Type == SpaceTypeCompany || space.Type == SpaceTypeDepartment && provider != "local" {
+		return 0, ErrInvalidRequest
 	}
 	if space.ApprovalProvider == provider && space.ExternalApprovalTemplateID == template && sameApprovers(space.Approvers, userIDs) && sameIDSet(space.ApproverRoleIDs, roleIDs) {
 		return 0, nil
@@ -175,7 +185,7 @@ func (s *MemoryStore) ReviewVersion(ctx context.Context, skillID, versionID, rev
 	if !ok {
 		return Version{}, ErrNotFound
 	}
-	if s.spaces[skill.SpaceID].ApprovalProvider != "local" || reviewer == "" || !s.hasAccessLocked(reviewer, skill.SpaceID, SpaceActionRead) {
+	if s.spaces[skill.SpaceID].ApprovalProvider != "local" || reviewer == "" || (s.spaces[skill.SpaceID].Type != SpaceTypeCompany && !s.hasAccessLocked(reviewer, skill.SpaceID, SpaceActionRead)) {
 		return Version{}, ErrReviewForbidden
 	}
 	for i, version := range s.versions[skillID] {

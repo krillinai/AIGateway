@@ -16,6 +16,8 @@ import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/compon
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   addSkillSpaceMember,
+  skillSpaceTypeLabels,
+  updateSkillSpace,
   getSkillOAAvailability,
   hasLocalSkillApproval,
   listSkillSpaceCandidates,
@@ -65,12 +67,17 @@ export function SkillSpacesPanel({
   const [approvalEnabled, setApprovalEnabled] = useState(false);
   const [approvalProvider, setApprovalProvider] = useState<"local" | "dingtalk">("local");
   const [templateId, setTemplateId] = useState("");
+  const [hrbpUserId, setHRBPUserId] = useState("");
+  const hrbpCandidatesQuery = useQuery({ queryKey: ["skill-space-hrbp-candidates", approverTarget?.spaceId], queryFn: () => listSkillSpaceApproverCandidates(approverTarget!.spaceId, true), enabled: approverTarget?.spaceType === "department" });
   const candidatesQuery = useQuery({ queryKey: ["skill-space-approver-candidates",approverTarget?.spaceId], queryFn: () => listSkillSpaceApproverCandidates(approverTarget!.spaceId), enabled: Boolean(approverTarget) });
   const roleCandidatesQuery = useQuery({ queryKey: ["skill-space-approver-role-candidates", approverTarget?.spaceId], queryFn: () => listSkillSpaceApproverRoleCandidates(approverTarget!.spaceId), enabled: Boolean(approverTarget) && approvalProvider === "local" && approvalEnabled });
   const approverMutation = useMutation({
     mutationFn: async (confirmed: boolean) => {
       const spaceId = approverTarget!.spaceId;
       await setSkillSpaceApproval(spaceId, approvalProvider, approvalProvider === "dingtalk" ? trimInput(templateId) : "", approvalProvider === "local" && approvalEnabled ? approverUserIds : [], confirmed, approvalProvider === "local" && approvalEnabled ? approverRoleIds : []);
+      if (approverTarget!.spaceType === "department" && hrbpUserId !== (approverTarget!.hrbpUserId ?? "")) {
+        await updateSkillSpace({ spaceId, name: approverTarget!.name, description: approverTarget!.description, hrbpUserId });
+      }
     },
     onError: (error) => {
       if (error instanceof APIError && error.code === "approval_reset_required") setResetCount(Number(error.details[0]?.affected_versions ?? 0));
@@ -113,11 +120,11 @@ export function SkillSpacesPanel({
         {spacesQuery.isError ? <TableStateRow colSpan={7} tone="danger"><ErrorAlert>技能空间加载失败</ErrorAlert></TableStateRow> : null}
         {!spacesQuery.isLoading && !spacesQuery.isError && spaces.length === 0 ? <TableStateRow colSpan={7}><EmptyState title="暂无技能空间" /></TableStateRow> : null}
         {spaces.map((space) => <TableRow key={space.spaceId}>
-          <TableCell><div className="text-sm font-medium leading-5">{space.name}</div><div className="mt-0.5 max-w-96 truncate text-[13px] leading-5 text-muted-foreground">{space.description || "-"}</div></TableCell>
+          <TableCell><div className="text-sm font-medium leading-5">{space.name}</div><div className="text-xs text-muted-foreground">{skillSpaceTypeLabels[space.spaceType ?? "normal"]}</div><div className="mt-0.5 max-w-96 truncate text-[13px] leading-5 text-muted-foreground">{space.description || "-"}</div></TableCell>
           <TableCell>{approvalSummary(space)}</TableCell>
           <TableCell className="text-right font-mono text-sm">{space.memberCount}</TableCell><TableCell className="text-right font-mono text-sm">{space.skillCount}</TableCell><TableCell className="text-right font-mono text-sm">{space.publishedCount}</TableCell>
           <TableCell className="font-mono text-[13px] text-muted-foreground">{formatDateTime(space.updatedAt)}</TableCell>
-          <TableCell className="text-right"><div className="flex justify-end gap-2"><Button aria-label={`查看 ${space.name} Skill`} onClick={() => onOpenSpace(space.spaceId)} size="sm" variant="secondary">查看 Skill</Button><Button aria-label={`管理${space.name}空间授权`} onClick={() => { setAuthorizationSubject("account"); setAuthorizationId(space.spaceId); }} size="sm" variant="secondary">空间授权</Button>{canUpdate ? <><Button aria-label={`设置 ${space.name}`} onClick={() => { setApproverTarget(space); setApprovalEnabled(Boolean(space.approvers.length || space.approverRoleIds?.length || space.approverRoles?.length)); setApproverRoleIds(space.approverRoleIds ?? space.approverRoles?.map((role) => role.roleId) ?? []); setRoleSearch(""); setApproverUserIds(space.approvers.map((person) => person.userId)); setCandidateSearch(""); setResetCount(0); setApprovalProvider(space.approvalProvider ?? "local"); setTemplateId(space.externalApprovalTemplateId ?? ""); approverMutation.reset(); }} size="sm" variant="secondary"><Settings2 data-icon="inline-start" aria-hidden="true" />设置</Button><Button aria-label={`编辑 ${space.name}`} onClick={() => onEditSpace(space)} size="sm" variant="secondary"><Edit3 data-icon="inline-start" aria-hidden="true" />编辑</Button></> : null}</div></TableCell>
+          <TableCell className="text-right"><div className="flex justify-end gap-2"><Button aria-label={`查看 ${space.name} Skill`} onClick={() => onOpenSpace(space.spaceId)} size="sm" variant="secondary">查看 Skill</Button><Button aria-label={`管理${space.name}空间授权`} onClick={() => { setAuthorizationSubject("account"); setAuthorizationId(space.spaceId); }} size="sm" variant="secondary">空间授权</Button>{canUpdate ? <>{space.spaceType !== "company" ? <Button aria-label={`设置 ${space.name}`} onClick={() => { setHRBPUserId(space.hrbpUserId ?? ""); setApproverTarget(space); setApprovalEnabled(Boolean(space.approvers.length || space.approverRoleIds?.length || space.approverRoles?.length)); setApproverRoleIds(space.approverRoleIds ?? space.approverRoles?.map((role) => role.roleId) ?? []); setRoleSearch(""); setApproverUserIds(space.approvers.map((person) => person.userId)); setCandidateSearch(""); setResetCount(0); setApprovalProvider(space.approvalProvider ?? "local"); setTemplateId(space.externalApprovalTemplateId ?? ""); approverMutation.reset(); }} size="sm" variant="secondary"><Settings2 data-icon="inline-start" aria-hidden="true" />设置</Button> : null}<Button aria-label={`编辑 ${space.name}`} onClick={() => onEditSpace(space)} size="sm" variant="secondary"><Edit3 data-icon="inline-start" aria-hidden="true" />编辑</Button></> : null}</div></TableCell>
         </TableRow>)}
       </TableBody>
     </DataTableShell>
@@ -125,8 +132,9 @@ export function SkillSpacesPanel({
     <DetailDrawer open={Boolean(approverTarget)} onClose={() => { if (!approverMutation.isPending) setApproverTarget(null); }} title="空间设置" subtitle={approverTarget?.name ?? ""} contextLabel="技能中心">
       <form onSubmit={(event) => { event.preventDefault(); approverMutation.mutate(false); }}>
         <FieldGroup>
-          {!oaEnabled && approvalProvider === "dingtalk" ? <Field><FieldLabel>审批方式</FieldLabel><span>当前为钉钉 OA（已停用）</span><Button type="button" variant="outline" onClick={() => setApprovalProvider("local")}>改为本地审批</Button></Field> : <Field><FieldLabel htmlFor="skill-space-provider">审批方式</FieldLabel><Select value={approvalProvider} onValueChange={(value) => setApprovalProvider(value as "local" | "dingtalk")}><SelectTrigger id="skill-space-provider"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="local">本地审批</SelectItem>{oaEnabled ? <SelectItem value="dingtalk">钉钉 OA</SelectItem> : null}</SelectContent></Select></Field>}
+          {approverTarget?.spaceType !== "department" && (!oaEnabled && approvalProvider === "dingtalk" ? <Field><FieldLabel>审批方式</FieldLabel><span>当前为钉钉 OA（已停用）</span><Button type="button" variant="outline" onClick={() => setApprovalProvider("local")}>改为本地审批</Button></Field> : <Field><FieldLabel htmlFor="skill-space-provider">审批方式</FieldLabel><Select value={approvalProvider} onValueChange={(value) => setApprovalProvider(value as "local" | "dingtalk")}><SelectTrigger id="skill-space-provider"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="local">本地审批</SelectItem>{oaEnabled ? <SelectItem value="dingtalk">钉钉 OA</SelectItem> : null}</SelectContent></Select></Field>)}
           {approvalProvider === "dingtalk" && oaEnabled ? <Field><FieldLabel htmlFor="skill-space-template">钉钉审批模板 ID（processCode）</FieldLabel><Input id="skill-space-template" maxLength={128} required value={templateId} onChange={(event) => setTemplateId(event.target.value)} /></Field> : null}
+          {approverTarget?.spaceType === "department" ? <Field><FieldLabel htmlFor="skill-space-hrbp">HRBP（可选）</FieldLabel><Select value={hrbpUserId || "none"} onValueChange={value => setHRBPUserId(value === "none" ? "" : value)}><SelectTrigger id="skill-space-hrbp"><SelectValue placeholder="不配置" /></SelectTrigger><SelectContent><SelectItem value="none">不配置</SelectItem>{hrbpUserId && !hrbpCandidatesQuery.data?.some(person => person.userId === hrbpUserId) ? <SelectItem value={hrbpUserId}>{approverTarget.hrbpName || hrbpUserId}</SelectItem> : null}{hrbpCandidatesQuery.data?.map(person => <SelectItem key={person.userId} value={person.userId}>{person.name || person.email || person.userId}</SelectItem>)}</SelectContent></Select><span className="text-xs text-muted-foreground">仅在公司空间上传技能选择本部门时参与审核。</span>{hrbpCandidatesQuery.isError ? <ErrorAlert>HRBP 账户加载失败</ErrorAlert> : null}</Field> : null}
           {approvalProvider === "local" ? <Field orientation="horizontal"><Checkbox id="skill-space-approval" checked={approvalEnabled} onCheckedChange={(checked) => setApprovalEnabled(checked === true)} /><FieldLabel htmlFor="skill-space-approval">开启审批</FieldLabel></Field> : null}
           {approvalProvider === "local" && approvalEnabled ? <Field><FieldLabel htmlFor="skill-space-approver">直接审批账户</FieldLabel><span className="text-xs text-muted-foreground">账户与角色成员合并去重，提交时固定名单；需全员通过。</span>
             <div className="flex flex-wrap gap-2">{approverUserIds.map((id) => { const person = candidatesQuery.data?.find((candidate) => candidate.userId === id) ?? approverTarget?.approvers.find((candidate) => candidate.userId === id); return <Button key={id} type="button" variant="outline" size="sm" onClick={() => setApproverUserIds((items) => items.filter((item) => item !== id))} aria-label={`移除 ${person?.name || id}`}>{person?.name || id}<X aria-hidden="true" /></Button>; })}</div>
@@ -186,6 +194,7 @@ export function SkillSpacesPanel({
 }
 
 function approvalSummary(space: SkillSpace): string {
+  if (space.spaceType === "company") return "上传时选择审核部门";
   if (space.approvalProvider === "dingtalk") return "钉钉 OA";
   if (!hasLocalSkillApproval(space)) return "无需审批";
   const summaries: string[] = [];

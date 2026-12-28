@@ -514,6 +514,82 @@ func TestKnowledgeCallUsesBuiltinBindingAndRedactedAudit(t *testing.T) {
 	}
 }
 
+func TestWorkflowKnowledgeScopeNarrowsAndRechecksGrants(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	capability := Capability{ID: "cap", UpstreamServerID: KnowledgeAdapterServerID, Type: CapabilityTool, UpstreamName: KnowledgeSearchUpstreamName, ExposedName: KnowledgeSearchExposedName, Status: StatusActive}
+	for _, err := range []error{
+		store.SaveAgent(ctx, AgentRegistration{AgentID: "agent", Status: StatusActive}),
+		store.SaveUpstreamServer(ctx, UpstreamServer{ID: KnowledgeAdapterServerID, Transport: TransportBuiltin, Status: StatusActive}),
+		store.SaveCapability(ctx, capability),
+		store.SaveGrant(ctx, AccountGrant{ID: "grant", UserID: "user", CapabilityID: capability.ID, GrantType: GrantTool}),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	granted := []string{"selected", "unselected"}
+	upstream := &recordingUpstreamClient{}
+	service := newTestService(Config{Store: store, UpstreamClient: upstream, TokenCipher: testTokenCipher(),
+		KnowledgeMCPAccessResolver: knowledgeMCPAccessResolverFunc(func(context.Context, string) ([]string, error) { return granted, nil }),
+		KnowledgeResolver: knowledgeResolverFunc(func(_ context.Context, id string) (KnowledgeBinding, error) {
+			return KnowledgeBinding{KnowledgeBaseID: id, ExternalKnowledgeBaseID: id}, nil
+		}),
+	})
+	request := ToolCallRequest{Identity: AgentIdentity{UserID: "user", AgentID: "agent"}, ExposedName: capability.ExposedName, KnowledgeBaseIDs: []string{"selected", "ungranted"}, Arguments: JSONMap{"query": "采购"}}
+	if _, err := service.CallTool(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if bindings := upstream.lastCall.KnowledgeBindings; len(bindings) != 1 || bindings[0].KnowledgeBaseID != "selected" {
+		t.Fatalf("应只检索选中且获授权的知识库: %+v", bindings)
+	}
+	service.SetWorkflowGateResourceResolver(func(context.Context, string, string) ([]string, []string, error) {
+		return []string{"selected", "unselected"}, nil, nil
+	})
+	gate := GateRequest{UserID: "user", AgentID: "agent", UpstreamServerID: capability.UpstreamServerID, UpstreamName: capability.UpstreamName, ExposedName: capability.ExposedName,
+		RequestHeaders: JSONMap{workflowGateTaskKey: "task", workflowGateKnowledgeKey: []string{"selected", "unselected"}}}
+	if err := service.CheckGateResultAccess(ctx, request.Identity, gate); err != nil {
+		t.Fatal(err)
+	}
+	granted = []string{"unselected"}
+	if err := service.CheckGateResultAccess(ctx, request.Identity, gate); err == nil {
+		t.Fatal("知识库部分撤权后不应返回检索范围更大的旧结果")
+	}
+	if _, err := service.CallTool(ctx, request); err == nil || upstream.calls != 1 {
+		t.Fatalf("撤权后不应调用上游: calls=%d err=%v", upstream.calls, err)
+	}
+	capability.ConfirmRequired = true
+	if err := store.SaveCapability(ctx, capability); err != nil {
+		t.Fatal(err)
+	}
+	token := AccountToken{ID: "token", UserID: "user", TokenHash: HashToken("account-token"), Status: StatusActive, Scopes: []string{"mcp:call"}}
+	if err := store.RotateAccountToken(ctx, token.UserID, token); err != nil {
+		t.Fatal(err)
+	}
+	granted = []string{"selected", "unselected"}
+	request.Identity.Subject = "user"
+	request.Identity.TokenID = token.ID
+	request.BearerToken = "account-token"
+	request.WorkflowTaskID = "task"
+	request.KnowledgeBaseIDs = granted
+	confirmation, err := service.CallTool(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	granted = []string{"selected"}
+	completed, err := service.AcceptConfirmation(ctx, confirmation.StructuredContent.(JSONMap)["gate_id"].(string))
+	if err != nil || completed.Status != GateCompleted || service.CheckGateResultAccess(ctx, request.Identity, completed) != nil {
+		t.Fatalf("撤销部分授权后，批准仅查询剩余范围并允许读取结果: %s %v", completed.Status, err)
+	}
+	if bindings := upstream.lastCall.KnowledgeBindings; len(bindings) != 1 || bindings[0].KnowledgeBaseID != "selected" {
+		t.Fatalf("批准不应检索已撤权知识库: %+v", bindings)
+	}
+	granted = []string{"unselected"}
+	if err := service.CheckGateResultAccess(ctx, request.Identity, completed); err == nil {
+		t.Fatal("本次实际使用的知识库被撤权后不应返回结果")
+	}
+}
+
 func TestKnowledgeCallUsesAccountMCPPermissionsInsteadOfAgentDataScope(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()

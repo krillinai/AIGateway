@@ -32,9 +32,10 @@ import (
 )
 
 type staticBearerTransport struct {
-	token   string
-	agentID string
-	base    http.RoundTripper
+	token          string
+	agentID        string
+	base           http.RoundTripper
+	scopedWorkflow bool
 }
 
 func (t staticBearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -45,6 +46,9 @@ func (t staticBearerTransport) RoundTrip(req *http.Request) (*http.Response, err
 		agentID = "agent-1"
 	}
 	req.Header.Set("X-Claw-Agent-ID", agentID)
+	if t.scopedWorkflow {
+		req.Header.Set("X-Claw-Workflow-Resources", "1")
+	}
 	base := t.base
 	if base == nil {
 		base = http.DefaultTransport

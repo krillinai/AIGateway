@@ -16,16 +16,20 @@ const spaceSummarySelect = `SELECT sp.space_id,sp.name,sp.description,sp.created
 (SELECT count(*) FROM skills s WHERE s.space_id=sp.space_id AND s.current_version_id IS NOT NULL),
 COALESCE((SELECT json_agg(json_build_object('user_id',c.user_id,'name',COALESCE(a.name,'')) ORDER BY a.name,c.user_id) FROM approval_config_approvers c JOIN accounts a ON a.user_id=c.user_id WHERE c.scope_type='skill_space' AND c.scope_id=sp.space_id),'[]'::json),sp.approval_provider,sp.external_approval_template_id,
 COALESCE((SELECT json_agg(json_build_object('role_id',c.role_id,'name',r.name) ORDER BY r.name,c.role_id) FROM approval_config_roles c JOIN rbac_roles r ON r.role_id=c.role_id WHERE c.scope_type='skill_space' AND c.scope_id=sp.space_id),'[]'::json)
+,sp.space_type,COALESCE(sp.hrbp_user_id,''),COALESCE((SELECT COALESCE(NULLIF(a.name,''),NULLIF(a.email,''),NULLIF(a.phone,''),a.user_id) FROM accounts a WHERE a.user_id=sp.hrbp_user_id),'')
 FROM skill_spaces sp`
 
 func (s *PostgresStore) CreateSpace(ctx context.Context, space Space) (SpaceSummary, error) {
+	if space.Type == "" {
+		space.Type = SpaceTypeNormal
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return SpaceSummary{}, err
 	}
 	defer tx.Rollback(ctx)
-	_, err = tx.Exec(ctx, `INSERT INTO skill_spaces (space_id,name,description,created_by,updated_by,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-		space.SpaceID, space.Name, space.Description, space.CreatedBy, space.UpdatedBy, space.CreatedAt, space.UpdatedAt)
+	_, err = tx.Exec(ctx, `INSERT INTO skill_spaces (space_id,name,description,created_by,updated_by,created_at,updated_at,space_type,hrbp_user_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		space.SpaceID, space.Name, space.Description, space.CreatedBy, space.UpdatedBy, space.CreatedAt, space.UpdatedAt, space.Type, nullableText(space.HRBPUserID))
 	if err != nil {
 		return SpaceSummary{}, mapSpaceStoreError(err)
 	}
@@ -42,13 +46,38 @@ func (s *PostgresStore) CreateSpace(ctx context.Context, space Space) (SpaceSumm
 }
 
 func (s *PostgresStore) UpdateSpace(ctx context.Context, space Space) (SpaceSummary, error) {
-	tag, err := s.pool.Exec(ctx, `UPDATE skill_spaces SET name=$2,description=$3,updated_by=$4,updated_at=$5 WHERE space_id=$1`,
-		space.SpaceID, space.Name, space.Description, space.UpdatedBy, space.UpdatedAt)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
+		return SpaceSummary{}, err
+	}
+	defer tx.Rollback(ctx)
+	var oldType, provider string
+	if err := tx.QueryRow(ctx, `SELECT space_type,approval_provider FROM skill_spaces WHERE space_id=$1 FOR UPDATE`, space.SpaceID).Scan(&oldType, &provider); err != nil {
+		return SpaceSummary{}, mapSpaceNotFound(err)
+	}
+	if space.Type == SpaceTypeDepartment && provider != "local" {
+		return SpaceSummary{}, ErrInvalidRequest
+	}
+	if oldType != space.Type && (oldType == SpaceTypeCompany || space.Type == SpaceTypeCompany) {
+		var used bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM skills WHERE space_id=$1) OR EXISTS(SELECT 1 FROM approval_config_approvers WHERE scope_type='skill_space' AND scope_id=$1) OR EXISTS(SELECT 1 FROM approval_config_roles WHERE scope_type='skill_space' AND scope_id=$1)`, space.SpaceID).Scan(&used); err != nil {
+			return SpaceSummary{}, err
+		}
+		if used || provider != "local" {
+			return SpaceSummary{}, ErrSpaceTypeChange
+		}
+	}
+	if space.HRBPUserID != "" {
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT status='active' FROM accounts WHERE user_id=$1 FOR SHARE`, space.HRBPUserID).Scan(&active); err != nil || !active {
+			return SpaceSummary{}, ErrMemberNotFound
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE skill_spaces SET name=$2,description=$3,updated_by=$4,updated_at=$5,space_type=$6,hrbp_user_id=$7 WHERE space_id=$1`, space.SpaceID, space.Name, space.Description, space.UpdatedBy, space.UpdatedAt, space.Type, nullableText(space.HRBPUserID)); err != nil {
 		return SpaceSummary{}, mapSpaceStoreError(err)
 	}
-	if tag.RowsAffected() == 0 {
-		return SpaceSummary{}, ErrSpaceNotFound
+	if err := tx.Commit(ctx); err != nil {
+		return SpaceSummary{}, err
 	}
 	return s.GetSpace(ctx, space.SpaceID)
 }
@@ -80,7 +109,7 @@ func (s *PostgresStore) GetSpace(ctx context.Context, spaceID string) (SpaceSumm
 
 func (s *PostgresStore) ListAuthorizedSpaces(ctx context.Context, userID string) ([]Space, error) {
 	rows, err := s.pool.Query(ctx, `SELECT sp.space_id,sp.name,sp.description,sp.updated_at,
-	bool_or(g.action='read'),bool_or(g.action='write'),sp.approval_provider,sp.external_approval_template_id
+	bool_or(g.action='read'),bool_or(g.action='write'),sp.approval_provider,sp.external_approval_template_id,sp.space_type
 FROM skill_spaces sp JOIN effective_data_resource_permissions g ON g.resource_type='skill_space' AND g.resource_id=sp.space_id AND g.user_id=$1
 GROUP BY sp.space_id ORDER BY sp.updated_at DESC,sp.space_id`, userID)
 	if err != nil {
@@ -91,7 +120,7 @@ GROUP BY sp.space_id ORDER BY sp.updated_at DESC,sp.space_id`, userID)
 	for rows.Next() {
 		var item Space
 		var read, write bool
-		if err := rows.Scan(&item.SpaceID, &item.Name, &item.Description, &item.UpdatedAt, &read, &write, &item.ApprovalProvider, &item.ExternalApprovalTemplateID); err != nil {
+		if err := rows.Scan(&item.SpaceID, &item.Name, &item.Description, &item.UpdatedAt, &read, &write, &item.ApprovalProvider, &item.ExternalApprovalTemplateID, &item.Type); err != nil {
 			return nil, err
 		}
 		if !read {
@@ -217,7 +246,7 @@ func (s *PostgresStore) RemoveSpaceMember(ctx context.Context, spaceID, userID s
 func scanSpaceSummary(row rowScanner, item *SpaceSummary) error {
 	var approvers, roles []byte
 	if err := row.Scan(&item.SpaceID, &item.Name, &item.Description, &item.CreatedBy, &item.UpdatedBy, &item.CreatedAt, &item.UpdatedAt,
-		&item.MemberCount, &item.SkillCount, &item.PublishedCount, &approvers, &item.ApprovalProvider, &item.ExternalApprovalTemplateID, &roles); err != nil {
+		&item.MemberCount, &item.SkillCount, &item.PublishedCount, &approvers, &item.ApprovalProvider, &item.ExternalApprovalTemplateID, &roles, &item.Type, &item.HRBPUserID, &item.HRBPName); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(approvers, &item.Approvers); err != nil {

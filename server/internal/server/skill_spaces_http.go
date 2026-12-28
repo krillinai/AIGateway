@@ -13,9 +13,11 @@ import (
 )
 
 type skillSpaceRequest struct {
-	SpaceID     string `json:"space_id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	SpaceID     string  `json:"space_id"`
+	Name        string  `json:"name"`
+	Description string  `json:"description"`
+	Type        *string `json:"space_type"`
+	HRBPUserID  *string `json:"hrbp_user_id"`
 }
 
 type skillSpaceMemberRequest struct {
@@ -32,11 +34,13 @@ type skillSpaceMemberResponse struct {
 }
 
 type appSkillSpaceResponse struct {
-	SpaceID     string    `json:"space_id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	UpdatedAt   time.Time `json:"updated_at"`
-	Actions     []string  `json:"actions"`
+	Type              string                      `json:"space_type"`
+	ReviewDepartments []skillhub.ReviewDepartment `json:"review_departments,omitempty"`
+	SpaceID           string                      `json:"space_id"`
+	Name              string                      `json:"name"`
+	Description       string                      `json:"description"`
+	UpdatedAt         time.Time                   `json:"updated_at"`
+	Actions           []string                    `json:"actions"`
 }
 
 func mountSkillSpaceAdminRoutes(admin *gin.RouterGroup, opts Options) {
@@ -46,8 +50,8 @@ func mountSkillSpaceAdminRoutes(admin *gin.RouterGroup, opts Options) {
 	read := skillRequirePermission(opts.RBACService, rbac.PermissionSkillRead)
 	admin.GET("/skill-spaces", read, handleAdminSkillSpaces(opts.SkillHubService))
 	admin.GET("/skill-spaces/detail", read, handleAdminSkillSpace(opts.SkillHubService))
-	admin.POST("/skill-spaces", skillRequirePermission(opts.RBACService, rbac.PermissionSkillSpaceCreate), handleAdminCreateSkillSpace(opts.SkillHubService))
-	admin.PUT("/skill-spaces", skillRequirePermission(opts.RBACService, rbac.PermissionSkillSpaceUpdate), handleAdminUpdateSkillSpace(opts.SkillHubService))
+	admin.POST("/skill-spaces", skillRequirePermission(opts.RBACService, rbac.PermissionSkillSpaceCreate), handleAdminCreateSkillSpace(opts.SkillHubService, opts.AccountService, opts.RBACService))
+	admin.PUT("/skill-spaces", skillRequirePermission(opts.RBACService, rbac.PermissionSkillSpaceUpdate), handleAdminUpdateSkillSpace(opts.SkillHubService, opts.AccountService, opts.RBACService))
 	admin.GET("/skill-spaces/approver-candidates", skillRequirePermission(opts.RBACService, rbac.PermissionSkillSpaceUpdate), handleSkillSpaceApproverCandidates(opts.SkillHubService, opts.AccountService, opts.RBACService))
 	admin.GET("/skill-spaces/approver-role-candidates", skillRequirePermission(opts.RBACService, rbac.PermissionSkillSpaceUpdate), handleSkillSpaceApproverRoleCandidates(opts.SkillHubService, opts.RBACService))
 	admin.PUT("/skill-spaces/approver", skillOperationLog(opts.Logger, "skill_space_approver_update"), skillRequirePermission(opts.RBACService, rbac.PermissionSkillSpaceUpdate), handleSkillSpaceApprover(opts.SkillHubService, opts.AccountService, opts.RBACService))
@@ -111,7 +115,7 @@ func handleSkillSpaceApproverCandidates(service *skillhub.Service, accountServic
 				skillError(c, err)
 				return
 			}
-			if allowed && service.CheckSpaceRead(c.Request.Context(), account.UserID, spaceID) == nil {
+			if allowed && (c.Query("hrbp") == "1" || service.CheckSpaceRead(c.Request.Context(), account.UserID, spaceID) == nil) {
 				items = append(items, gin.H{"user_id": account.UserID, "name": account.DisplayName(), "email": account.Email})
 			}
 		}
@@ -184,7 +188,7 @@ func handleAppSkillSpaces(service *skillhub.Service) gin.HandlerFunc {
 		response := make([]appSkillSpaceResponse, 0, len(items))
 		for _, item := range items {
 			response = append(response, appSkillSpaceResponse{
-				SpaceID: item.SpaceID, Name: item.Name, Description: item.Description,
+				Type: item.Type, ReviewDepartments: item.ReviewDepartments, SpaceID: item.SpaceID, Name: item.Name, Description: item.Description,
 				UpdatedAt: item.UpdatedAt, Actions: item.Actions,
 			})
 		}
@@ -218,7 +222,7 @@ func handleAdminSkillSpace(service *skillhub.Service) gin.HandlerFunc {
 	}
 }
 
-func handleAdminCreateSkillSpace(service *skillhub.Service) gin.HandlerFunc {
+func handleAdminCreateSkillSpace(service *skillhub.Service, accountService *accounts.Service, rbacService *rbac.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request skillSpaceRequest
 		if decodeSkillJSON(c, &request) != nil {
@@ -226,7 +230,11 @@ func handleAdminCreateSkillSpace(service *skillhub.Service) gin.HandlerFunc {
 			return
 		}
 		account, _ := currentAccount(c)
-		item, err := service.CreateSpace(c.Request.Context(), request.Name, request.Description, account.UserID)
+		config := skillhub.SpaceSettings{Type: skillhub.SpaceTypeNormal}
+		if !applySkillSpaceSettings(c, accountService, rbacService, request, &config) {
+			return
+		}
+		item, err := service.CreateSpace(c.Request.Context(), request.Name, request.Description, account.UserID, config)
 		if err != nil {
 			skillError(c, err)
 			return
@@ -235,7 +243,7 @@ func handleAdminCreateSkillSpace(service *skillhub.Service) gin.HandlerFunc {
 	}
 }
 
-func handleAdminUpdateSkillSpace(service *skillhub.Service) gin.HandlerFunc {
+func handleAdminUpdateSkillSpace(service *skillhub.Service, accountService *accounts.Service, rbacService *rbac.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request skillSpaceRequest
 		if decodeSkillJSON(c, &request) != nil {
@@ -246,7 +254,16 @@ func handleAdminUpdateSkillSpace(service *skillhub.Service) gin.HandlerFunc {
 			return
 		}
 		account, _ := currentAccount(c)
-		item, err := service.UpdateSpace(c.Request.Context(), request.SpaceID, request.Name, request.Description, account.UserID)
+		current, err := service.GetSpace(c.Request.Context(), request.SpaceID)
+		if err != nil {
+			skillError(c, err)
+			return
+		}
+		config := current.SpaceSettings
+		if !applySkillSpaceSettings(c, accountService, rbacService, request, &config) {
+			return
+		}
+		item, err := service.UpdateSpace(c.Request.Context(), request.SpaceID, request.Name, request.Description, account.UserID, config)
 		if err != nil {
 			skillError(c, err)
 			return
@@ -379,4 +396,29 @@ func handleAdminRemoveSkillSpaceMember(service *skillhub.Service) gin.HandlerFun
 		}
 		c.Status(http.StatusNoContent)
 	}
+}
+
+func applySkillSpaceSettings(c *gin.Context, service *accounts.Service, rbacService *rbac.Service, request skillSpaceRequest, config *skillhub.SpaceSettings) bool {
+	if request.Type != nil {
+		config.Type = *request.Type
+	}
+	if request.HRBPUserID != nil {
+		config.HRBPUserID = strings.TrimSpace(*request.HRBPUserID)
+	}
+	if config.Type != skillhub.SpaceTypeDepartment {
+		config.HRBPUserID = ""
+	}
+	if config.HRBPUserID != "" {
+		account, err := service.Account(c.Request.Context(), config.HRBPUserID)
+		if err != nil || account.Status != accounts.StatusActive {
+			skillError(c, skillhub.ErrMemberNotFound)
+			return false
+		}
+		allowed, err := rbacService.HasPermission(c.Request.Context(), config.HRBPUserID, rbac.PermissionSkillRead)
+		if err != nil || !allowed {
+			skillError(c, skillhub.ErrMemberNotFound)
+			return false
+		}
+	}
+	return true
 }

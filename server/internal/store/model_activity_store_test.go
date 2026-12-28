@@ -13,7 +13,7 @@ import (
 )
 
 func TestModelActivityPostgresMatchesMemory(t *testing.T) {
-	pool, _ := skillRoleTestDatabase(t, 91)
+	pool, _ := skillRoleTestDatabase(t, 92)
 	ctx := context.Background()
 	postgres := NewMCPGatewayStore(pool)
 	memory := mcpgateway.NewMemoryStore()

@@ -9,6 +9,9 @@ import (
 func (s *MemoryStore) CreateSpace(_ context.Context, space Space) (SpaceSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if space.Type == "" {
+		space.Type = SpaceTypeNormal
+	}
 	if space.ApprovalProvider == "" {
 		space.ApprovalProvider = "local"
 	}
@@ -39,6 +42,21 @@ func (s *MemoryStore) UpdateSpace(_ context.Context, space Space) (SpaceSummary,
 			return SpaceSummary{}, ErrSpaceNameConflict
 		}
 	}
+	if space.Type == SpaceTypeDepartment && current.ApprovalProvider != "local" {
+		return SpaceSummary{}, ErrInvalidRequest
+	}
+	if current.Type != space.Type && (current.Type == SpaceTypeCompany || space.Type == SpaceTypeCompany) {
+		if localApprovalConfigured(current) && current.Type != SpaceTypeCompany || current.ApprovalProvider != "local" {
+			return SpaceSummary{}, ErrSpaceTypeChange
+		}
+		for _, skill := range s.skills {
+			if skill.SpaceID == space.SpaceID {
+				return SpaceSummary{}, ErrSpaceTypeChange
+			}
+		}
+	}
+	current.SpaceSettings = space.SpaceSettings
+	current.HRBPName = space.HRBPName
 	current.Name, current.Description, current.UpdatedBy, current.UpdatedAt = space.Name, space.Description, space.UpdatedBy, space.UpdatedAt
 	s.spaces[space.SpaceID] = current
 	return s.spaceSummaryLocked(current), nil

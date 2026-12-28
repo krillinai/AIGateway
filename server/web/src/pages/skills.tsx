@@ -1,3 +1,5 @@
+import { SkillReviewDepartments } from "@/components/skill-review-departments";
+import { SkillTagManager } from "@/components/skill-tags";
 import { skillWorkflowStageLabels } from "@/lib/skill-ai-review-api";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Edit3, FolderInput, PackageCheck, PackagePlus, Plus, Power, PowerOff, RefreshCw, Trash2, Upload, UserPlus } from "lucide-react";
@@ -36,6 +38,7 @@ import { APIError } from "@/lib/api";
 import { SkillReviewForm } from "./skill-detail";
 import {
   createGitHubSource,
+  skillSpaceTypeLabels, type SkillSpaceType,
   createSkillSpace,
   deleteUnpublishedSkill,
   disableGitHubSource,
@@ -97,6 +100,7 @@ export function SkillsPage() {
   const [deleteTarget, setDeleteTarget] = useState<AdminSkill | null>(null);
   const [version, setVersion] = useState("");
   const [uploadSpaceId, setUploadSpaceId] = useState("");
+  const [reviewDepartmentIds, setReviewDepartmentIds] = useState<string[]>([]);
   const [changelog, setChangelog] = useState("");
   const [packageFile, setPackageFile] = useState<File | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -121,9 +125,12 @@ export function SkillsPage() {
   const [spaceEditor, setSpaceEditor] = useState<{ space: SkillSpace | null } | null>(null);
   const [spaceName, setSpaceName] = useState("");
   const [spaceDescription, setSpaceDescription] = useState("");
+  const [spaceType, setSpaceType] = useState<SkillSpaceType>("normal");
 
   const skillsQuery = useQuery({ queryKey: skillsKey, queryFn: listSkills, enabled: Boolean(spaceId) });
   const spacesQuery = useQuery({ queryKey: ["skill-spaces"], queryFn: listSkillSpaces });
+  const uploadSpace = spacesQuery.data?.find(space => space.spaceId === uploadSpaceId);
+  useEffect(() => { setReviewDepartmentIds([]); }, [uploadSpaceId]);
   const sourceAvailabilityQuery = useQuery({ queryKey: skillSourceAvailabilityKey, queryFn: getSkillSourceAvailability });
   const cloudSettingsQuery = useQuery({ queryKey: ["cloud-skill-settings"], queryFn: getCloudSkillSettings });
   const skillSourceEnabled = sourceAvailabilityQuery.data === true;
@@ -165,8 +172,8 @@ export function SkillsPage() {
 
   const spaceMutation = useMutation({
     mutationFn: () => spaceEditor?.space
-      ? updateSkillSpace({ spaceId: spaceEditor.space.spaceId, name: trimInput(spaceName), description: trimInput(spaceDescription) })
-      : createSkillSpace({ name: trimInput(spaceName), description: trimInput(spaceDescription) }),
+      ? updateSkillSpace({ spaceId: spaceEditor.space.spaceId, name: trimInput(spaceName), description: trimInput(spaceDescription), spaceType })
+      : createSkillSpace({ name: trimInput(spaceName), description: trimInput(spaceDescription), spaceType }),
     onSuccess: () => {
       setSpaceEditor(null);
       void queryClient.invalidateQueries({ queryKey: ["skill-spaces"] });
@@ -174,6 +181,7 @@ export function SkillsPage() {
   });
 
   function openSpaceEditor(space: SkillSpace | null) {
+    setSpaceType(space?.spaceType ?? "normal");
     setSpaceName(space?.name ?? "");
     setSpaceDescription(space?.description ?? "");
     spaceMutation.reset();
@@ -242,7 +250,7 @@ export function SkillsPage() {
   }, [spacesQuery.data, uploadOpen, uploadSpaceId]);
 
   const uploadMutation = useMutation({
-    mutationFn: () => uploadSkillVersion({ ...(uploadTarget ? { skillId: uploadTarget.skillId } : {}), spaceId: uploadSpaceId, version: cleanInputIdentifier(version), changelog: trimInput(changelog), packageFile: packageFile as File }),
+    mutationFn: () => uploadSkillVersion({ ...(uploadTarget ? { skillId: uploadTarget.skillId } : {}), spaceId: uploadSpaceId, ...(uploadSpace?.spaceType === "company" ? { reviewDepartmentIds } : {}), version: cleanInputIdentifier(version), changelog: trimInput(changelog), packageFile: packageFile as File }),
     onSuccess: (result) => {
       setUploadOpen(false);
       resetUploadForm();
@@ -360,6 +368,7 @@ export function SkillsPage() {
   });
 
   function resetUploadForm() {
+    setReviewDepartmentIds([]);
     setUploadTarget(null);
     setVersion("");
     setUploadSpaceId("");
@@ -384,7 +393,7 @@ export function SkillsPage() {
 
   function submitUpload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (uploadMutation.isPending || !uploadSpaceId || !version || !packageFile) return;
+    if (uploadMutation.isPending || !uploadSpaceId || !version || !packageFile || uploadSpace?.spaceType === "company" && reviewDepartmentIds.length < 2) return;
     uploadMutation.mutate();
   }
 
@@ -493,7 +502,7 @@ export function SkillsPage() {
     batchSpaceMutation.reset();
     setBatchPublishError(null);
     setNotice(null);
-    const spaces = spacesQuery.data ?? [];
+    const spaces = (spacesQuery.data ?? []).filter(space => space.spaceType !== "company");
     const initialTarget = spaces.find((space) => selectedSkills.some((skill) => skill.spaceId !== space.spaceId)) ?? spaces[0];
     setTargetSpaceId(initialTarget?.spaceId ?? "");
     setBatchSpaceOpen(true);
@@ -564,6 +573,7 @@ export function SkillsPage() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <TabsList className="h-auto justify-start">
             <TabsTrigger value="spaces">技能空间</TabsTrigger>
+            {canManage && <TabsTrigger value="tags">技能标签</TabsTrigger>}
             {skillSourceEnabled ? <TabsTrigger value="sources">GitHub 来源</TabsTrigger> : null}
           </TabsList>
           {toolbarActions ? <div className="flex flex-wrap items-center gap-2">{toolbarActions}</div> : null}
@@ -675,6 +685,7 @@ export function SkillsPage() {
           />
           }
         </TabsContent>
+        {canManage && <TabsContent className="mt-6" value="tags"><SkillTagManager /></TabsContent>}
         {skillSourceEnabled ? <TabsContent className="mt-6" value="sources">
           <SkillSourcesTable
             canDisable={canDisableSource}
@@ -726,6 +737,7 @@ export function SkillsPage() {
               <FieldLabel htmlFor="skill-space-name">空间名称</FieldLabel>
               <Input id="skill-space-name" maxLength={100} required value={spaceName} onChange={(event) => setSpaceName(event.target.value)} />
             </Field>
+            <Field><FieldLabel htmlFor="skill-space-type">空间类型</FieldLabel><Select value={spaceType} onValueChange={value => setSpaceType(value as SkillSpaceType)}><SelectTrigger id="skill-space-type"><SelectValue /></SelectTrigger><SelectContent>{Object.entries(skillSpaceTypeLabels).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent></Select><FieldDescription>公司空间在上传时选择审核部门；部门空间可配置审核人和 HRBP。</FieldDescription></Field>
             <Field>
               <FieldLabel htmlFor="skill-space-description">说明</FieldLabel>
               <Textarea id="skill-space-description" maxLength={500} value={spaceDescription} onChange={(event) => setSpaceDescription(event.target.value)} />
@@ -759,6 +771,7 @@ export function SkillsPage() {
                 {(spacesQuery.data ?? []).map((space) => <option key={space.spaceId} value={space.spaceId}>{space.name}</option>)}
               </FilterSelect>}
             </Field>
+            <SkillReviewDepartments space={uploadSpace} selected={reviewDepartmentIds} onChange={setReviewDepartmentIds} disabled={uploadMutation.isPending} />
             <Field>
               <FieldLabel htmlFor="skill-version">版本号</FieldLabel>
               <Input id="skill-version" aria-label="版本号" disabled={uploadMutation.isPending} maxLength={64} required value={version} onChange={(event) => setVersion(event.target.value)} />
@@ -777,7 +790,7 @@ export function SkillsPage() {
             {uploadMutation.isError ? <ErrorAlert error={uploadMutation.error}>上传失败：{errorMessage(uploadMutation.error)}。请检查版本号和 ZIP 包后重试。</ErrorAlert> : null}
             <Field className="flex-wrap justify-end" orientation="horizontal">
               <Button disabled={uploadMutation.isPending} onClick={closeUpload} type="button" variant="outline">取消</Button>
-              <Button disabled={uploadMutation.isPending || !uploadSpaceId || !version || !packageFile} type="submit" variant="primary">
+              <Button disabled={uploadMutation.isPending || !uploadSpaceId || !version || !packageFile || uploadSpace?.spaceType === "company" && reviewDepartmentIds.length < 2} type="submit" variant="primary">
                 {uploadMutation.isPending ? "上传中..." : uploadTarget ? "确认替换" : "确认上传"}
               </Button>
             </Field>
@@ -799,7 +812,7 @@ export function SkillsPage() {
               <FieldLabel htmlFor="batch-skill-space">目标技能空间</FieldLabel>
               <Select value={targetSpaceId} onValueChange={setTargetSpaceId}>
                 <SelectTrigger aria-label="目标技能空间" id="batch-skill-space"><SelectValue placeholder="选择目标技能空间" /></SelectTrigger>
-                <SelectContent><SelectGroup>{(spacesQuery.data ?? []).map((space) => <SelectItem key={space.spaceId} value={space.spaceId}>{space.name}</SelectItem>)}</SelectGroup></SelectContent>
+                <SelectContent><SelectGroup>{(spacesQuery.data ?? []).filter(space => space.spaceType !== "company").map((space) => <SelectItem key={space.spaceId} value={space.spaceId}>{space.name}</SelectItem>)}</SelectGroup></SelectContent>
               </Select>
               <FieldDescription>
                 已选择 {selectedSkills.length} 个 Skill，来自 {selectedSpaceCount} 个技能空间；实际调整 {moveCandidateCount} 个。
@@ -828,7 +841,7 @@ export function SkillsPage() {
           onSubmit={submitSource}
           pending={sourceMutation.isPending}
           source={editingSource ?? undefined}
-          spaces={spacesQuery.data ?? []}
+          spaces={(spacesQuery.data ?? []).filter(space => space.spaceType !== "company")}
           initialToken={editingToken}
         />
         {sourceMutation.isError ? <ErrorAlert error={sourceMutation.error}>保存失败：{errorMessage(sourceMutation.error)}</ErrorAlert> : null}

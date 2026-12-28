@@ -37,6 +37,8 @@ type ContributionRecord struct {
 	SkillName              string             `json:"skill_name"`
 	VersionID              string             `json:"version_id"`
 	Version                *string            `json:"version"`
+	SpaceName              string             `json:"space_name"`
+	SpaceType              string             `json:"space_type,omitempty"`
 	SpaceID                string             `json:"space_id"`
 	Source                 string             `json:"source"`
 	ApprovalID             *string            `json:"approval_id"`
@@ -269,7 +271,7 @@ func ContributionCSV(response ContributionResponse) ([]byte, error) {
 			writer.Write(append(append([]string{csvText(row.EmployeeID), csvText(row.EmployeeName), strconv.Itoa(row.Uploads), strconv.Itoa(row.FirstApprovals), strconv.Itoa(row.ScoredCount), csvNumber(row.AverageScore)}, stamp...), response.Coverage.Notice))
 		}
 	} else {
-		writer.Write(append([]string{"员工ID", "员工姓名", "Skill ID", "Skill名称", "版本ID", "版本", "空间ID", "来源", "审核ID", "上传或首次通过时间", "审核状态", "场景价值", "结果有效性", "使用便利性", "复用价值", "总分", "审核意见", "实体可用"}, metadata...))
+		writer.Write(append([]string{"员工ID", "员工姓名", "Skill ID", "Skill名称", "版本ID", "版本", "空间ID", "空间名称", "空间类型", "来源", "审核ID", "上传或首次通过时间", "审核状态", "场景价值", "结果有效性", "使用便利性", "复用价值", "总分", "审核意见", "实体可用"}, metadata...))
 		for _, row := range response.Items.([]ContributionRecord) {
 			scores := []string{"", "", "", "", ""}
 			if row.Scores != nil {
@@ -279,7 +281,7 @@ func ContributionCSV(response ContributionResponse) ([]byte, error) {
 			for _, approver := range row.Approvers {
 				comments = append(comments, approver.Name+" ("+approver.UserID+"): "+approver.Comment)
 			}
-			fields := []string{csvText(row.EmployeeID), csvText(row.EmployeeName), csvText(row.SkillID), csvText(row.SkillName), csvText(row.VersionID), csvText(pointerString(row.Version)), csvText(row.SpaceID), csvText(row.Source), csvText(pointerString(row.ApprovalID)), row.OccurredAt.Format(time.RFC3339), pointerString(row.Status)}
+			fields := []string{csvText(row.EmployeeID), csvText(row.EmployeeName), csvText(row.SkillID), csvText(row.SkillName), csvText(row.VersionID), csvText(pointerString(row.Version)), csvText(row.SpaceID), csvText(row.SpaceName), csvText(spaceTypeLabel(row.SpaceType)), csvText(row.Source), csvText(pointerString(row.ApprovalID)), row.OccurredAt.Format(time.RFC3339), pointerString(row.Status)}
 			fields = append(fields, scores...)
 			fields = append(fields, csvText(strings.Join(comments, "\n")), strconv.FormatBool(row.EntityAvailable))
 			writer.Write(append(append(fields, stamp...), row.HistoryStatus))
@@ -311,11 +313,22 @@ func pointerString(value *string) string {
 
 func firstApprovalRecord(skill Skill, version Version, source, approvalID string, progress *LocalApproval, now time.Time) ContributionRecord {
 	status := "approved"
-	row := ContributionRecord{ID: skill.SkillID, EmployeeID: version.UploadedByUserID, EmployeeName: version.UploadedByName, SkillID: skill.SkillID, SkillName: skill.Name, VersionID: version.VersionID, Version: &version.Version, SpaceID: skill.SpaceID, Source: source, ApprovalID: &approvalID, OccurredAt: now, Status: &status, Approvers: []ApprovalDecision{}, EntityAvailable: true, HistoryStatus: "confirmed"}
+	row := ContributionRecord{ID: skill.SkillID, EmployeeID: version.UploadedByUserID, EmployeeName: version.UploadedByName, SkillID: skill.SkillID, SkillName: skill.Name, VersionID: version.VersionID, Version: &version.Version, SpaceName: skill.SpaceName, SpaceType: skill.SpaceType, SpaceID: skill.SpaceID, Source: source, ApprovalID: &approvalID, OccurredAt: now, Status: &status, Approvers: []ApprovalDecision{}, EntityAvailable: true, HistoryStatus: "confirmed"}
 	if progress != nil {
 		row.Scores = progress.ScoreSummary
 		row.Approvers = progress.Approvers
 		row.ScoringStandardVersion = &progress.ScoringStandardVersion
 	}
 	return row
+}
+
+func spaceTypeLabel(value string) string {
+	switch value {
+	case SpaceTypeCompany:
+		return "公司"
+	case SpaceTypeDepartment:
+		return "部门"
+	default:
+		return "普通"
+	}
 }

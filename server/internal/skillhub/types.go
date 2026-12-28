@@ -23,6 +23,8 @@ const (
 )
 
 var (
+	ErrReviewDepartmentRequired = errors.New("请选择具有有效审核人员的部门")
+	ErrSpaceTypeChange          = errors.New("公司空间类型仅可在空间无技能且未配置审批时切换")
 	ErrInvalidRequest           = errors.New("invalid skillhub request")
 	ErrPackageInvalid           = errors.New("invalid skill package")
 	ErrPackageTooLarge          = errors.New("skill package too large")
@@ -66,6 +68,8 @@ func (e *SkillConflictError) Unwrap() error {
 }
 
 type Skill struct {
+	Tags             []Tag               `json:"tags,omitempty"`
+	SpaceType        string              `json:"space_type,omitempty"`
 	SkillID          string              `json:"skill_id"`
 	SpaceID          string              `json:"space_id"`
 	SpaceName        string              `json:"space_name"`
@@ -77,6 +81,19 @@ type Skill struct {
 	CreatedAt        time.Time           `json:"created_at"`
 	UpdatedAt        time.Time           `json:"updated_at"`
 	LatestVersion    *SkillLatestVersion `json:"latest_version,omitempty"`
+}
+
+type UploadPreview struct {
+	Name  string               `json:"name"`
+	Match *UploadPreviewTarget `json:"match,omitempty"`
+}
+
+type UploadPreviewTarget struct {
+	SkillID   string `json:"skill_id"`
+	Name      string `json:"name"`
+	SpaceID   string `json:"space_id"`
+	SpaceName string `json:"space_name"`
+	Tags      []Tag  `json:"tags,omitempty"`
 }
 
 type SkillLatestVersion struct {
@@ -160,6 +177,7 @@ type ApprovalDecision struct {
 }
 
 type LocalApproval struct {
+	ReviewDepartments      []ReviewDepartment `json:"review_departments,omitempty"`
 	WorkflowStage          string             `json:"workflow_stage,omitempty"`
 	CanSubmitReview        bool               `json:"can_submit_review"`
 	CanRetryAI             bool               `json:"can_retry_ai"`
@@ -213,6 +231,7 @@ type SkillSpaceMoveResult struct {
 }
 
 type PublishedItem struct {
+	Tags          []Tag              `json:"tags,omitempty"`
 	SkillID       string             `json:"skill_id"`
 	SpaceID       string             `json:"space_id"`
 	SpaceName     string             `json:"space_name"`
@@ -244,46 +263,75 @@ type PackageMetadata struct {
 }
 
 type UploadVersionInput struct {
-	TargetSkillID     string
-	SpaceID           string
-	Version           string
-	Changelog         string
-	Package           io.Reader
-	CreatedBy         string
-	UploadedByUserID  string
-	UploadedByAgentID string
-	Origin            string
+	TagIDs              []string
+	ConfirmExisting     bool
+	ReplaceTags         bool
+	ReviewDepartmentIDs []string
+	TargetSkillID       string
+	SpaceID             string
+	Version             string
+	Changelog           string
+	Package             io.Reader
+	CreatedBy           string
+	UploadedByUserID    string
+	UploadedByAgentID   string
+	Origin              string
 }
 
 type CreateVersionInput struct {
-	SpaceID           string
-	Version           string
-	Changelog         string
-	Package           io.Reader
-	CreatedBy         string
-	Publish           bool
-	Resolution        string
-	TargetSkillID     string
-	Source            *VersionSourceEvidence
-	UploadedByUserID  string
-	UploadedByAgentID string
-	Origin            string
+	TagIDs              []string
+	ConfirmExisting     bool
+	ReplaceTags         bool
+	ReviewDepartmentIDs []string
+	SpaceID             string
+	Version             string
+	Changelog           string
+	Package             io.Reader
+	CreatedBy           string
+	Publish             bool
+	Resolution          string
+	TargetSkillID       string
+	Source              *VersionSourceEvidence
+	UploadedByUserID    string
+	UploadedByAgentID   string
+	Origin              string
+}
+
+const (
+	SpaceTypeNormal     = "normal"
+	SpaceTypeDepartment = "department"
+	SpaceTypeCompany    = "company"
+)
+
+type ReviewDepartment struct {
+	SpaceID   string     `json:"space_id"`
+	Name      string     `json:"name"`
+	Approvers []Approver `json:"approvers"`
+	HRBP      *Approver  `json:"hrbp,omitempty"`
+}
+
+type SpaceSettings struct {
+	Type       string `json:"space_type"`
+	HRBPUserID string `json:"hrbp_user_id"`
 }
 
 type Space struct {
-	ApproverRoleIDs            []string       `json:"approver_role_ids"`
-	ApproverRoles              []ApprovalRole `json:"approver_roles"`
-	Approvers                  []Approver     `json:"approvers"`
-	ApprovalProvider           string         `json:"approval_provider"`
-	ExternalApprovalTemplateID string         `json:"external_approval_template_id"`
-	SpaceID                    string         `json:"space_id"`
-	Name                       string         `json:"name"`
-	Description                string         `json:"description"`
-	CreatedBy                  string         `json:"created_by,omitempty"`
-	UpdatedBy                  string         `json:"updated_by,omitempty"`
-	CreatedAt                  time.Time      `json:"created_at,omitempty"`
-	UpdatedAt                  time.Time      `json:"updated_at"`
-	Actions                    []string       `json:"actions,omitempty"`
+	SpaceSettings
+	HRBPName                   string             `json:"hrbp_name,omitempty"`
+	ReviewDepartments          []ReviewDepartment `json:"review_departments,omitempty"`
+	ApproverRoleIDs            []string           `json:"approver_role_ids"`
+	ApproverRoles              []ApprovalRole     `json:"approver_roles"`
+	Approvers                  []Approver         `json:"approvers"`
+	ApprovalProvider           string             `json:"approval_provider"`
+	ExternalApprovalTemplateID string             `json:"external_approval_template_id"`
+	SpaceID                    string             `json:"space_id"`
+	Name                       string             `json:"name"`
+	Description                string             `json:"description"`
+	CreatedBy                  string             `json:"created_by,omitempty"`
+	UpdatedBy                  string             `json:"updated_by,omitempty"`
+	CreatedAt                  time.Time          `json:"created_at,omitempty"`
+	UpdatedAt                  time.Time          `json:"updated_at"`
+	Actions                    []string           `json:"actions,omitempty"`
 }
 
 type SpaceSummary struct {

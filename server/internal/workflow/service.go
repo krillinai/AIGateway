@@ -27,16 +27,22 @@ var (
 )
 
 type Node struct {
-	ID                string   `json:"node_id"`
-	Order             int      `json:"order"`
-	Type              string   `json:"type"`
-	Title             string   `json:"title"`
-	Assignee          string   `json:"assignee_user_id"`
-	AssigneeUsers     []string `json:"assignee_user_ids,omitempty"`
-	AssigneeRoles     []string `json:"assignee_role_ids,omitempty"`
-	AssigneeInitiator bool     `json:"assignee_initiator,omitempty"`
-	ResolvedUsers     []string `json:"resolved_user_ids,omitempty"`
-	Instruction       string   `json:"instruction"`
+	ID                string         `json:"node_id"`
+	Order             int            `json:"order"`
+	Type              string         `json:"type"`
+	Title             string         `json:"title"`
+	Assignee          string         `json:"assignee_user_id"`
+	AssigneeUsers     []string       `json:"assignee_user_ids,omitempty"`
+	AssigneeRoles     []string       `json:"assignee_role_ids,omitempty"`
+	AssigneeInitiator bool           `json:"assignee_initiator,omitempty"`
+	ResolvedUsers     []string       `json:"resolved_user_ids,omitempty"`
+	Instruction       string         `json:"instruction"`
+	Resources         *NodeResources `json:"resources,omitempty"`
+}
+
+type NodeResources struct {
+	KnowledgeBaseIDs []string `json:"knowledge_base_ids,omitempty"`
+	MCPServerIDs     []string `json:"mcp_server_ids,omitempty"`
 }
 
 type Template struct {
@@ -65,6 +71,7 @@ type Task struct {
 	Assignee      string          `json:"assignee_user_id"`
 	AssigneeUsers []string        `json:"assignee_user_ids"`
 	Instruction   string          `json:"instruction"`
+	Resources     *NodeResources  `json:"resources,omitempty"`
 	Input         json.RawMessage `json:"input"`
 	Output        json.RawMessage `json:"output,omitempty"`
 	Status        string          `json:"status"`
@@ -200,6 +207,9 @@ func (s *Service) validate(ctx context.Context, nodes []Node, full bool) error {
 			return ErrAssignees
 		}
 		seen[node.ID] = true
+		if node.Resources != nil && (node.Type != "agent" || !validResourceIDs(node.Resources.KnowledgeBaseIDs) || !validResourceIDs(node.Resources.MCPServerIDs)) {
+			return ErrInvalid
+		}
 		if full && (strings.TrimSpace(node.Title) == "" || strings.TrimSpace(node.Instruction) == "") {
 			return ErrInvalid
 		}
@@ -208,6 +218,20 @@ func (s *Service) validate(ctx context.Context, nodes []Node, full bool) error {
 		}
 	}
 	return nil
+}
+
+func validResourceIDs(ids []string) bool {
+	if len(ids) > 100 {
+		return false
+	}
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || len(id) > 128 || strings.TrimSpace(id) != id || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
 }
 
 func scanTemplate(row pgx.Row) (Template, error) {
@@ -256,6 +280,21 @@ func (s *Service) Save(ctx context.Context, actor, id, name, description string,
 	}
 	if errors.Is(err, ErrMissing) && expected != 0 {
 		return Template{}, ErrConflict
+	}
+	previousAgentNodes := make(map[string]*NodeResources, len(previous.Nodes))
+	for _, node := range previous.Nodes {
+		if node.Type == "agent" {
+			previousAgentNodes[node.ID] = node.Resources
+		}
+	}
+	for index := range nodes {
+		if nodes[index].Type == "agent" && nodes[index].Resources == nil {
+			if resources, exists := previousAgentNodes[nodes[index].ID]; exists {
+				nodes[index].Resources = resources
+			} else {
+				nodes[index].Resources = &NodeResources{}
+			}
+		}
 	}
 	if err := s.validate(ctx, nodes, err == nil && previous.Status == "enabled"); err != nil {
 		return Template{}, err
@@ -586,7 +625,7 @@ func (s *Service) Complete(ctx context.Context, id, user, agent, key, decision, 
 	} else if task.Order+1 < len(nodes) {
 		next := nodes[task.Order+1]
 		nextID := uuid.NewString()
-		result.NextTask = &Task{ID: nextID, InstanceID: instanceID, NodeID: next.ID, Order: next.Order, Type: next.Type, Assignee: legacyAssignee(next), AssigneeUsers: next.ResolvedUsers, Instruction: next.Instruction, Status: "pending"}
+		result.NextTask = &Task{ID: nextID, InstanceID: instanceID, NodeID: next.ID, Order: next.Order, Type: next.Type, Assignee: legacyAssignee(next), AssigneeUsers: next.ResolvedUsers, Instruction: next.Instruction, Resources: next.Resources, Status: "pending"}
 	} else {
 		result.Status = "succeeded"
 	}
@@ -686,6 +725,7 @@ func (s *Service) Instance(ctx context.Context, id, user string, admin bool, fil
 		t.SharedContext = item.SharedContext
 		t.NodePathPrefix = nodePrefix(id, t.NodeID)
 		t.Instruction = item.Nodes[t.Order].Instruction
+		t.Resources = item.Nodes[t.Order].Resources
 		item.Tasks = append(item.Tasks, t)
 	}
 	return item, rows.Err()
@@ -757,6 +797,7 @@ func (s *Service) Tasks(ctx context.Context, user, kind string, limit int, curso
 			return nil, "", err
 		}
 		t.Instruction = nodes[t.Order].Instruction
+		t.Resources = nodes[t.Order].Resources
 		t.Input = json.RawMessage(`{}`)
 		items = append(items, t)
 		created = append(created, createdAt)
@@ -786,6 +827,7 @@ func (s *Service) Task(ctx context.Context, id, user, kind string) (Task, error)
 		return t, err
 	}
 	t.Instruction = nodes[t.Order].Instruction
+	t.Resources = nodes[t.Order].Resources
 	t.SharedContext, err = s.readSharedContext(ctx, t.InstanceID, user)
 	if err != nil {
 		return Task{}, err

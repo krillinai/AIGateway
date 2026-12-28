@@ -8,6 +8,9 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/krillinai/Clawee/server/internal/accounts"
+	"github.com/krillinai/Clawee/server/internal/knowledge"
+	"github.com/krillinai/Clawee/server/internal/mcpgateway"
 	"github.com/krillinai/Clawee/server/internal/rbac"
 	"github.com/krillinai/Clawee/server/internal/sharedfiles"
 	"github.com/krillinai/Clawee/server/internal/workflow"
@@ -241,6 +244,45 @@ func mountWorkflowRoutes(app, admin *gin.RouterGroup, opts Options) {
 	if s == nil || s.DB == nil || opts.AccountService == nil {
 		return
 	}
+	admin.GET("/workflow-resource-options", requirePermission(opts.RBACService, rbac.PermissionWorkflowTemplateManage), func(c *gin.Context) {
+		type option struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		bases, servers := []option{}, []option{}
+		ctx := c.Request.Context()
+		if opts.MCPAuth.Enabled && opts.ProxyGateway != nil {
+			items, err := opts.ProxyGateway.Store().ListUpstreamServers(ctx)
+			if err != nil {
+				workflowError(c, err)
+				return
+			}
+			knowledgeAvailable := false
+			for _, item := range items {
+				if item.DeletedAt != nil || item.Status != mcpgateway.StatusActive {
+					continue
+				}
+				if item.ID == mcpgateway.KnowledgeAdapterServerID {
+					knowledgeAvailable = true
+					continue
+				}
+				servers = append(servers, option{item.ID, item.Name})
+			}
+			if knowledgeAvailable && opts.KnowledgeService != nil {
+				items, err := opts.KnowledgeService.ListKnowledgeBases(ctx)
+				if err != nil {
+					workflowError(c, err)
+					return
+				}
+				for _, item := range items {
+					if item.Status == knowledge.KnowledgeBaseActive {
+						bases = append(bases, option{item.KnowledgeBaseID, item.Name})
+					}
+				}
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"knowledge_bases": bases, "mcp_servers": servers}})
+	})
 	admin.GET("/workflow-templates", requirePermission(opts.RBACService, rbac.PermissionWorkflowTemplateManage), func(c *gin.Context) {
 		limit, cursor, ok := workflowPage(c)
 		if !ok {
@@ -495,6 +537,11 @@ func mountWorkflowRoutes(app, admin *gin.RouterGroup, opts Options) {
 		item, err := s.Task(c.Request.Context(), c.Param("id"), currentUserID(c), "")
 		if err != nil {
 			workflowError(c, err)
+			return
+		}
+		principal, _ := currentPrincipal(c)
+		if item.Resources != nil && principal.ClientID == accounts.ClientDSH && c.GetHeader("X-Claw-Workflow-Resources") != "1" {
+			abortAuthorizationError(c, http.StatusUpgradeRequired, "workflow_resources_required", "此节点需要支持资源限制的工作流插件")
 			return
 		}
 		c.JSON(200, gin.H{"data": item})

@@ -7,7 +7,7 @@ import (
 
 const personalApprovalProcessSQL = `(v.source_id IS NOT NULL OR (` + aiHumanGateSQL + `)) AND r.status='pending' AND a.status='pending' AND r.scope_id=s.space_id AND r.content_digest=v.package_sha256
 AND EXISTS (SELECT 1 FROM skill_spaces sp WHERE sp.space_id=s.space_id AND sp.approval_provider='local'
-AND (EXISTS (SELECT 1 FROM approval_config_approvers c WHERE c.scope_type='skill_space' AND c.scope_id=sp.space_id)
+AND (sp.space_type='company' OR EXISTS (SELECT 1 FROM approval_config_approvers c WHERE c.scope_type='skill_space' AND c.scope_id=sp.space_id)
 OR EXISTS (SELECT 1 FROM approval_config_roles c WHERE c.scope_type='skill_space' AND c.scope_id=sp.space_id)))`
 
 const personalApprovalSelect = `SELECT r.id,s.skill_id,v.version_id,v.version,s.name,r.scope_id,r.content_digest,r.status,
@@ -20,8 +20,9 @@ LEFT JOIN approval_request_approvers a ON a.request_id=r.id AND a.user_id=$1
 WHERE r.business_type='skill_version' AND r.action='publish' AND r.scope_type='skill_space'
 AND EXISTS (SELECT 1 FROM accounts u WHERE u.user_id=$1 AND u.status='active')
 AND (a.user_id=$1 OR v.uploaded_by_user_id=$1)
-AND EXISTS (SELECT 1 FROM effective_data_resource_permissions g WHERE g.user_id=$1 AND g.resource_type='skill_space' AND g.resource_id=r.scope_id AND g.action='read')
-AND EXISTS (SELECT 1 FROM effective_data_resource_permissions g WHERE g.user_id=$1 AND g.resource_type='skill_space' AND g.resource_id=s.space_id AND g.action='read')`
+AND ((r.review_departments<>'[]'::jsonb AND a.user_id=$1 AND r.scope_id=s.space_id AND r.content_digest=v.package_sha256)
+OR (EXISTS (SELECT 1 FROM effective_data_resource_permissions g WHERE g.user_id=$1 AND g.resource_type='skill_space' AND g.resource_id=r.scope_id AND g.action='read')
+AND EXISTS (SELECT 1 FROM effective_data_resource_permissions g WHERE g.user_id=$1 AND g.resource_type='skill_space' AND g.resource_id=s.space_id AND g.action='read')))`
 
 func scanPersonalApproval(row rowScanner, item *PersonalApproval) error {
 	err := row.Scan(&item.RequestID, &item.SkillID, &item.VersionID, &item.Version, &item.Title, &item.SpaceID, &item.ContentDigest, &item.Status, &item.MyStatus, &item.InitiatedBy, &item.CreatedAt, &item.ActedAt, &item.CanProcess, &item.WorkflowStage, &item.CanRetryAI)

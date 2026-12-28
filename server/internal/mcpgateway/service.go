@@ -63,6 +63,7 @@ type Service struct {
 	resolveRoleIDs             func(context.Context, string) ([]string, error)
 	agentOwnerResolver         func(context.Context, string) (string, error)
 	accountActiveValidator     func(context.Context, string) error
+	workflowGateResources      func(context.Context, string, string) ([]string, []string, error)
 	ensureAccountTokenMu       sync.Mutex
 }
 
@@ -98,6 +99,8 @@ type ToolCallRequest struct {
 	ConfirmationMode         string
 	ConfirmationElicitor     UserConfirmationElicitor
 	EndpointUpstreamServerID string
+	KnowledgeBaseIDs         []string
+	WorkflowTaskID           string
 	ProgressToken            any
 	ProgressHandler          ProgressHandler
 }
@@ -110,6 +113,7 @@ type ToolCallResult struct {
 
 type ConfirmationRetryRequest struct {
 	GateID                   string
+	WorkflowTaskID           string
 	Identity                 AgentIdentity
 	ExposedName              string
 	Arguments                JSONMap
@@ -889,7 +893,13 @@ func (s *Service) CallTool(ctx context.Context, req ToolCallRequest) (ToolCallRe
 		return ToolCallResult{}, fmt.Errorf("mcp tool is not granted: %s", req.ExposedName)
 	}
 	if IsKnowledgeSearchCapability(capability) {
-		knowledgeBaseIDs, scopeErr := s.resolveMCPKnowledgeBaseIDs(ctx, req.Identity.UserID)
+		var knowledgeBaseIDs []string
+		var scopeErr error
+		if req.KnowledgeBaseIDs != nil {
+			knowledgeBaseIDs, scopeErr = s.WorkflowKnowledgeIDs(ctx, req.Identity.UserID, req.KnowledgeBaseIDs)
+		} else {
+			knowledgeBaseIDs, scopeErr = s.resolveMCPKnowledgeBaseIDs(ctx, req.Identity.UserID)
+		}
 		if scopeErr != nil {
 			audit.Decision = DecisionInternalError
 			audit.DecisionReason = scopeErr.Error()
@@ -1036,7 +1046,11 @@ func (s *Service) executeToolSnapshot(ctx context.Context, req ToolExecutionRequ
 			knowledgeBindings = append(knowledgeBindings, binding)
 		}
 	}
-	upstreamToken, err := s.resolveUpstreamBearer(req.Server, req.Request.BearerToken)
+	fallbackToken := req.Request.BearerToken
+	if req.Request.WorkflowTaskID != "" {
+		fallbackToken = ""
+	}
+	upstreamToken, err := s.resolveUpstreamBearer(req.Server, fallbackToken)
 	if err != nil {
 		audit.Decision = DecisionUpstreamError
 		if isKnowledgeSearch {
@@ -1291,6 +1305,19 @@ func (s *Service) ResolveConfirmation(ctx context.Context, req ConfirmationRetry
 }
 
 func (s *Service) CheckGateResultAccess(ctx context.Context, identity AgentIdentity, gate GateRequest) error {
+	if WorkflowGateTaskID(gate) != "" && isKnowledgeSearchGate(gate) {
+		if gate.UserID != identity.UserID || gate.AgentID != identity.AgentID {
+			return errors.New("mcp gate is not accessible by current account")
+		}
+		current, err := s.resolveWorkflowGateScope(ctx, gate)
+		used := knowledgeBaseIDsFromResolvedScope(JSONMap{"knowledge_base_ids": gate.ResponseHeaders[workflowGateKnowledgeKey]})
+		if len(used) == 0 {
+			used = workflowGateKnowledgeIDs(gate)
+		}
+		if err != nil || slices.ContainsFunc(used, func(id string) bool { return !slices.Contains(current, id) }) {
+			return errors.New("知识库授权范围已变化，请重新检索")
+		}
+	}
 	if gate.UpstreamServerID != "skill-contributions" {
 		return nil
 	}
@@ -1361,6 +1388,7 @@ func (s *Service) validateConfirmationRetry(ctx context.Context, gate GateReques
 		return err
 	}
 	if gate.AgentID != req.Identity.AgentID ||
+		WorkflowGateTaskID(gate) != req.WorkflowTaskID ||
 		gate.TenantID != agent.TenantID ||
 		gate.UserID != req.Identity.UserID ||
 		gate.ActorID != req.Identity.Subject ||
@@ -1430,6 +1458,11 @@ func (s *Service) executeAcceptedConfirmation(ctx context.Context, id string, pr
 	}
 	if gate.TokenHash == "" || gate.TokenID == "" || gate.UserID == "" || token.TokenHash != gate.TokenHash || token.ID != gate.TokenID || token.UserID != gate.UserID || token.Status != StatusActive || (token.ExpiresAt != nil && !token.ExpiresAt.After(now)) || !slices.Contains(token.Scopes, "mcp:call") {
 		failed, failErr := s.failExecutingGate(ctx, gate, "", errors.New("original mcp token is no longer valid"))
+		return failed, ToolCallResult{}, failErr
+	}
+	workflowKnowledgeIDs, err := s.resolveWorkflowGateScope(ctx, gate)
+	if err != nil {
+		failed, failErr := s.failExecutingGate(ctx, gate, "", err)
 		return failed, ToolCallResult{}, failErr
 	}
 	capability, err := s.store.GetCapabilityByExposedName(ctx, gate.ExposedName)
@@ -1511,6 +1544,9 @@ func (s *Service) executeAcceptedConfirmation(ctx context.Context, id string, pr
 		RequestBody:              cloneJSONMap(executionArguments),
 		CreatedAt:                started,
 	}
+	if workflowKnowledgeIDs != nil {
+		audit.ResolvedDataScope = JSONMap{"knowledge_base_ids": workflowKnowledgeIDs}
+	}
 	req := ToolCallRequest{
 		RequestID: requestID,
 		Identity: AgentIdentity{
@@ -1539,6 +1575,13 @@ func (s *Service) executeAcceptedConfirmation(ctx context.Context, id string, pr
 		SuccessDecision: DecisionConfirmationCompleted,
 		FailureDecision: DecisionConfirmationExecutionFailed,
 	})
+	responseHeaders := cloneJSONMap(audit.ResponseHeaders)
+	if workflowKnowledgeIDs != nil {
+		if responseHeaders == nil {
+			responseHeaders = JSONMap{}
+		}
+		responseHeaders[workflowGateKnowledgeKey] = knowledgeBaseIDsFromResolvedScope(audit.ResolvedDataScope)
+	}
 	completed := s.clock()
 	if execErr != nil {
 		if audit.Decision == DecisionConfirmationCompleted && audit.Error == "" {
@@ -1547,7 +1590,7 @@ func (s *Service) executeAcceptedConfirmation(ctx context.Context, id string, pr
 				From:             GateExecuting,
 				To:               GateCompleted,
 				ExecutionAuditID: audit.ID,
-				ResponseHeaders:  cloneJSONMap(audit.ResponseHeaders),
+				ResponseHeaders:  responseHeaders,
 				ResponseBody:     gateToolResponseBody(gate, result),
 				UpdatedAt:        completed,
 				CompletedAt:      completed,
@@ -1576,7 +1619,7 @@ func (s *Service) executeAcceptedConfirmation(ctx context.Context, id string, pr
 		From:             GateExecuting,
 		To:               GateCompleted,
 		ExecutionAuditID: audit.ID,
-		ResponseHeaders:  cloneJSONMap(audit.ResponseHeaders),
+		ResponseHeaders:  responseHeaders,
 		ResponseBody:     gateToolResponseBody(gate, result),
 		UpdatedAt:        completed,
 		CompletedAt:      completed,
@@ -1701,6 +1744,15 @@ func (s *Service) createTypedGate(ctx context.Context, input confirmationGateInp
 		ResponseBody:             cloneJSONMap(responseBody),
 		CreatedAt:                now,
 		UpdatedAt:                now,
+	}
+	if input.Request.WorkflowTaskID != "" {
+		if gate.RequestHeaders == nil {
+			gate.RequestHeaders = JSONMap{}
+		}
+		gate.RequestHeaders[workflowGateTaskKey] = input.Request.WorkflowTaskID
+		if ids := knowledgeBaseIDsFromResolvedScope(audit.ResolvedDataScope); len(ids) > 0 {
+			gate.RequestHeaders[workflowGateKnowledgeKey] = ids
+		}
 	}
 	if err := s.store.SaveGateRequest(ctx, gate); err != nil {
 		return GateRequest{}, nil, ProxyAuditRecord{}, err

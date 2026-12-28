@@ -16,6 +16,7 @@ import (
 	"github.com/krillinai/Clawee/server/internal/mcpgateway"
 	"github.com/krillinai/Clawee/server/internal/server"
 	"github.com/krillinai/Clawee/server/internal/sharedfiles"
+	"github.com/krillinai/Clawee/server/internal/store"
 	"github.com/krillinai/Clawee/server/internal/testpostgres"
 	"github.com/krillinai/Clawee/server/internal/workflow"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -71,6 +72,9 @@ func TestWorkflowHTTPAndMCPTaskAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = service.SetStatus(ctx, template.ID, ids[0], true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE workflow_templates SET definition_json=jsonb_set(definition_json,'{0}',(definition_json->0)-'resources') WHERE id=$1`, template.ID); err != nil {
 		t.Fatal(err)
 	}
 	started, err := service.Start(ctx, template.ID, ids[0], "start", []byte(`{"text":"private"}`))
@@ -266,6 +270,155 @@ func TestWorkflowHTTPAndMCPTaskAuthorization(t *testing.T) {
 		if len(items) != 1 || items[0].UserNames[ids[0]] != "Workflow User" || items[0].UserNames[ids[1]] != "Workflow User" {
 			t.Fatalf("instance names missing: %+v", items)
 		}
+	}
+}
+
+type workflowUpstreamRecorder struct {
+	fakeAdminUpstreamClient
+	requests chan mcpgateway.UpstreamCallRequest
+}
+
+func (r workflowUpstreamRecorder) CallTool(_ context.Context, req mcpgateway.UpstreamCallRequest) (mcpgateway.UpstreamCallResult, error) {
+	r.requests <- req
+	return mcpgateway.UpstreamCallResult{}, nil
+}
+
+func TestWorkflowScopedMCPHTTP(t *testing.T) {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, testpostgres.New(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	const userID, agentID, accountToken = "workflow-resource-user", "workflow-resource-agent", "account-resource-token"
+	store := store.NewMCPGatewayStore(pool)
+	if _, err := pool.Exec(ctx, `INSERT INTO accounts(user_id,email,name,password_hash,status,created_at,updated_at) VALUES($1,'workflow-resources@test.example','负责人','test','active',now(),now())`, userID); err != nil {
+		t.Fatal(err)
+	}
+	accountService, authOptions := accountTokenMCPAuthFixture(t, store, userID, agentID, accountToken)
+	if err := store.SaveAgent(ctx, mcpgateway.AgentRegistration{AgentID: agentID, Status: mcpgateway.StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"erp", "crm"} {
+		if err := store.SaveUpstreamServer(ctx, mcpgateway.UpstreamServer{ID: id, Name: id, Namespace: id, Transport: mcpgateway.TransportStreamableHTTP, Status: mcpgateway.StatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveCapability(ctx, mcpgateway.Capability{ID: "cap-" + id, UpstreamServerID: id, Type: mcpgateway.CapabilityTool, UpstreamName: "query", ExposedName: id + ".query", Status: mcpgateway.StatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveGrant(ctx, mcpgateway.AccountGrant{ID: "grant-" + id, CapabilityID: "cap-" + id, UserID: userID, GrantType: mcpgateway.GrantTool}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upstream := workflowUpstreamRecorder{requests: make(chan mcpgateway.UpstreamCallRequest, 4)}
+	proxy := testMCPGatewayService(store, upstream)
+	service := testWorkflowService(t, pool)
+	template, err := service.Save(ctx, userID, "", "采购核验", "", 0, []workflow.Node{{ID: "verify", Type: "agent", Title: "核验", Assignee: userID, Instruction: "执行", Resources: &workflow.NodeResources{MCPServerIDs: []string{"erp", "missing"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetStatus(ctx, template.ID, userID, true); err != nil {
+		t.Fatal(err)
+	}
+	started, err := service.Start(ctx, template.ID, userID, "run", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := newTestRouter(t, server.Options{AccountService: accountService, MCPAuth: authOptions, ProxyGateway: proxy, WorkflowService: service})
+	httpServer := httptest.NewServer(router)
+	t.Cleanup(httpServer.Close)
+	connect := func(path, token string) (*mcp.ClientSession, error) {
+		client := mcp.NewClient(&mcp.Implementation{Name: "workflow-resources-test", Version: "1.0.0"}, nil)
+		return client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL + path, HTTPClient: &http.Client{Transport: staticBearerTransport{token: token, agentID: agentID}}}, nil)
+	}
+	root, err := connect("/mcp", accountToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	readTask, err := root.CallTool(ctx, &mcp.CallToolParams{Name: "workflow_get_task", Arguments: map[string]any{"task_id": started.TaskID}})
+	if err != nil || !readTask.IsError {
+		t.Fatalf("旧客户端不能静默忽略资源限制: %+v %v", readTask, err)
+	}
+	prepared, err := root.CallTool(ctx, &mcp.CallToolParams{Name: "workflow_prepare_resources", Arguments: map[string]any{"task_id": started.TaskID}})
+	if err != nil || prepared.IsError {
+		t.Fatalf("资源准备失败: %+v %v", prepared, err)
+	}
+	preparedData := prepared.StructuredContent.(map[string]any)
+	credential, _ := preparedData["credential"].(string)
+	if credential == "" || credential == accountToken {
+		t.Fatal("资源凭据不应复用账号令牌")
+	}
+	if !reflect.DeepEqual(preparedData["unavailable_resources"], []any{"MCP 服务 missing"}) {
+		t.Fatal("部分资源不可用时应提示，并继续连接其余资源")
+	}
+	path := "/mcp/workflow/" + started.TaskID
+	for _, rejected := range []struct{ path, token string }{{"/mcp", credential}, {path + "-other", credential}, {path, accountToken}} {
+		if invalid, err := connect(rejected.path, rejected.token); err == nil {
+			_ = invalid.Close()
+			t.Fatal("错误范围的凭据不应建立连接")
+		}
+	}
+	scoped, err := connect(path, credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = scoped.Close() })
+	listed, err := scoped.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, tool := range listed.Tools {
+		names[tool.Name] = true
+	}
+	if !names["erp.query"] || names["crm.query"] || names["workflow_get_task"] {
+		t.Fatalf("只应发现已关联的资源工具及辅助门禁: %v", names)
+	}
+	if result, err := scoped.CallTool(ctx, &mcp.CallToolParams{Name: "erp.query"}); err != nil || result.IsError {
+		t.Fatalf("关联服务不能调用: %+v %v", result, err)
+	}
+	select {
+	case request := <-upstream.requests:
+		if request.BearerToken != "" {
+			t.Fatal("节点和账号令牌均不可发给上游")
+		}
+	default:
+		t.Fatal("未调用所选的上游服务")
+	}
+	capability, err := store.GetCapabilityByExposedName(ctx, "erp.query")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability.ApprovalRequired = true
+	if err := store.SaveCapability(ctx, capability); err != nil {
+		t.Fatal(err)
+	}
+	gateResult, err := scoped.CallTool(ctx, &mcp.CallToolParams{Name: "erp.query"})
+	if err != nil || gateResult.IsError {
+		t.Fatalf("节点调用未能发起门禁: %+v %v", gateResult, err)
+	}
+	gateID, _ := gateResult.StructuredContent.(map[string]any)["gate_id"].(string)
+	gate, err := proxy.AcceptConfirmation(ctx, gateID)
+	if err != nil || gate.Status != mcpgateway.GateCompleted || mcpgateway.WorkflowGateTaskID(gate) != started.TaskID {
+		t.Fatalf("门禁应以原账号和同一节点范围执行: id=%s status=%s err=%v", gateID, gate.Status, err)
+	}
+	if result, err := scoped.CallTool(ctx, &mcp.CallToolParams{Name: "crm.query"}); err == nil && !result.IsError {
+		t.Fatal("不能调用未关联服务")
+	}
+	if err := store.DeleteGrant(ctx, "grant-erp"); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := scoped.CallTool(ctx, &mcp.CallToolParams{Name: "erp.query"}); err == nil && !result.IsError {
+		t.Fatal("撤权后同一连接也不能继续调用")
+	}
+	prepared, err = root.CallTool(ctx, &mcp.CallToolParams{Name: "workflow_prepare_resources", Arguments: map[string]any{"task_id": started.TaskID}})
+	if err != nil || prepared.IsError {
+		t.Fatalf("所有资源撤权后仍应允许无资源执行: %+v %v", prepared, err)
+	}
+	preparedData = prepared.StructuredContent.(map[string]any)
+	if preparedData["credential"] != "" || !reflect.DeepEqual(preparedData["unavailable_resources"], []any{"MCP 服务 erp", "MCP 服务 missing"}) {
+		t.Fatalf("不可用资源应有提示: %+v %v", prepared, err)
 	}
 }
 
@@ -518,7 +671,9 @@ func TestWorkflowSharedCandidatesHTTPAndMCP(t *testing.T) {
 			t.Fatalf("候选模板详情 %d: %d %s", index, response.Code, response.Body.String())
 		}
 		if index < 2 {
-			var detail struct{ Data workflow.Template `json:"data"` }
+			var detail struct {
+				Data workflow.Template `json:"data"`
+			}
 			if json.Unmarshal(response.Body.Bytes(), &detail) != nil || !reflect.DeepEqual(detail.Data.UserNames, wantTemplateNames) {
 				t.Fatalf("候选模板负责人昵称缺失 %d: %s", index, response.Body.String())
 			}
@@ -543,7 +698,7 @@ func TestWorkflowSharedCandidatesHTTPAndMCP(t *testing.T) {
 			t.Fatal(err)
 		}
 		client := mcp.NewClient(&mcp.Implementation{Name: "shared-workflow", Version: "1.0.0"}, nil)
-		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL + "/mcp", HTTPClient: &http.Client{Transport: staticBearerTransport{token: token, agentID: fmt.Sprintf("shared-agent-%d", index)}}}, nil)
+		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL + "/mcp", HTTPClient: &http.Client{Transport: staticBearerTransport{token: token, agentID: fmt.Sprintf("shared-agent-%d", index), scopedWorkflow: true}}}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -14,6 +14,7 @@ import {
   listSkillSpaces,
   removeSkillSpaceMember,
   updateSkillSpaceMember,
+  updateSkillSpace,
   listSkillSpaceApproverCandidates,
   listSkillSpaceApproverRoleCandidates,
   setSkillSpaceApproval,
@@ -42,6 +43,7 @@ vi.mock("@/lib/skillhub-api", async () => {
     listSkillSpaces: vi.fn(),
     removeSkillSpaceMember: vi.fn(),
     updateSkillSpaceMember: vi.fn(),
+    updateSkillSpace: vi.fn(),
     listSkillSpaceApproverCandidates: vi.fn(),
     listSkillSpaceApproverRoleCandidates: vi.fn(async () => []),
     setSkillSpaceApproval: vi.fn()
@@ -74,6 +76,36 @@ const member = {
 };
 
 describe("SkillSpacesPanel", () => {
+  it("公司空间展示类型并使用上传时选部门，不提供审核配置", async () => {
+    vi.mocked(listSkillSpaces).mockResolvedValue([{ ...space, spaceType: "company" }]);
+    renderPanel({ canCreateMembers: false, canDeleteMembers: false, canUpdate: true, canUpdateMembers: false });
+    const row = (await screen.findByText(space.name)).closest("tr")!;
+    expect(within(row).getByText("公司")).toBeInTheDocument();
+    expect(within(row).getByText("上传时选择审核部门")).toBeInTheDocument();
+    expect(within(row).queryByRole("button", { name: `设置 ${space.name}` })).not.toBeInTheDocument();
+  });
+
+  it("部门可配置 HRBP，审批重审确认前不保存 HRBP", async () => {
+    vi.mocked(listSkillSpaces).mockResolvedValue([{ ...space, spaceType: "department", approvers: [{ userId: "usr_2", name: "李四" }] }]);
+    vi.mocked(listSkillSpaceApproverCandidates).mockImplementation(async (_spaceId, hrbp) => hrbp
+      ? [{ userId: "usr_3", name: "王五", email: "wangwu@example.com" }]
+      : [{ userId: "usr_2", name: "李四", email: "lisi@example.com" }]);
+    vi.mocked(setSkillSpaceApproval).mockRejectedValueOnce(new APIError("需重审", 409, "approval_reset_required", [{ affected_versions: 1 }])).mockResolvedValue(undefined);
+    renderPanel({ canCreateMembers: false, canDeleteMembers: false, canUpdate: true, canUpdateMembers: false });
+    fireEvent.click(await screen.findByRole("button", { name: `设置 ${space.name}` }));
+    const drawer = screen.getByRole("dialog", { name: "空间设置" });
+    expect(within(drawer).queryByRole("combobox", { name: "审批方式" })).not.toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("combobox", { name: "HRBP（可选）" }));
+    fireEvent.click(await screen.findByRole("option", { name: "王五" }));
+    await waitFor(() => expect(within(drawer).getByRole("button", { name: "保存" })).toBeEnabled());
+    fireEvent.click(within(drawer).getByRole("button", { name: "保存" }));
+    const confirm = await screen.findByRole("dialog", { name: "重新审批未发布版本" });
+    expect(updateSkillSpace).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole("button", { name: "确认修改" }));
+    await waitFor(() => expect(updateSkillSpace).toHaveBeenCalledWith({ spaceId: space.spaceId, name: space.name, description: space.description, hrbpUserId: "usr_3" }));
+    expect(listSkillSpaceApproverCandidates).toHaveBeenCalledWith(space.spaceId, true);
+  });
+
   it.each([false, true])("不再提供空间AI开关或Agent配置 canUpdate=%s", async canUpdate => {
     vi.mocked(listSkillSpaces).mockResolvedValue([space]);
     renderPanel({ canCreateMembers: false, canDeleteMembers: false, canUpdate, canUpdateMembers: false });
@@ -231,6 +263,7 @@ describe("SkillSpacesPanel", () => {
     ]);
     vi.mocked(addSkillSpaceMember).mockResolvedValue({ ...member, userId: "usr_2" });
     vi.mocked(updateSkillSpaceMember).mockResolvedValue(member);
+    vi.mocked(updateSkillSpace).mockResolvedValue(space);
     vi.mocked(removeSkillSpaceMember).mockResolvedValue(undefined);
     vi.mocked(listSkillSpaceApproverCandidates).mockResolvedValue([{ userId: "usr_2", name: "李四", email: "lisi@example.com" }]);
     vi.mocked(listSkillSpaceApproverRoleCandidates).mockResolvedValue([]);

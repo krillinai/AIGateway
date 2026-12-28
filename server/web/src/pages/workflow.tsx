@@ -1,3 +1,4 @@
+import { Checkbox } from "@/components/ui/checkbox";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, ChevronsUpDown, Plus, Save, Trash2 } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
@@ -22,7 +23,7 @@ import { APIError } from "@/lib/api";
 import { permissions } from "@/lib/rbac-api";
 import { skillWorkflowStageLabels } from "@/lib/skill-ai-review-api";
 import { listWorkflowTasks, type WorkflowTaskCursor } from "@/lib/workflow-task-list";
-import { workflowAdmin, type WorkflowAssignee, type WorkflowInstance, type WorkflowNode, type WorkflowTask, type WorkflowTemplate } from "@/lib/workflow-api";
+import { workflowAdmin, type WorkflowAssignee, type WorkflowInstance, type WorkflowNode, type WorkflowResourceOption, type WorkflowTask, type WorkflowTemplate } from "@/lib/workflow-api";
 
 const emptyTemplate = (): WorkflowTemplate => ({ id: "", name: "", description: "", status: "draft", revision: 0, nodes: [], created_at: "" });
 const nodeID = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -235,6 +236,21 @@ export function WorkflowTemplatesPage() {
   </PageShell>;
 }
 
+function WorkflowResourcePicker({ label, options, selected, disabled, onChange }: {
+  label: string; options: WorkflowResourceOption[]; selected: string[]; disabled: boolean; onChange(ids: string[]): void;
+}) {
+  const entries = [...options, ...selected.filter(id => !options.some(option => option.id === id)).map(id => ({ id, name: `${id}（不可用）` }))];
+  return <fieldset className="min-w-0 space-y-2" disabled={disabled}>
+    <legend className="text-sm font-medium">{label}</legend>
+    {entries.length === 0 ? <p className="text-xs text-muted-foreground">暂无可选{label}</p> : <div className="max-h-40 space-y-1 overflow-auto">
+      {entries.map(option => <label key={option.id} className="flex min-w-0 items-center gap-2 py-0.5 text-sm">
+        <Checkbox checked={selected.includes(option.id)} onCheckedChange={checked => onChange(checked === true ? [...selected, option.id] : selected.filter(id => id !== option.id))} />
+        <span className="min-w-0 break-all">{option.name}</span>
+      </label>)}
+    </div>}
+  </fieldset>;
+}
+
 export function WorkflowTemplateEditorPage() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -244,6 +260,8 @@ export function WorkflowTemplateEditorPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const detail = useQuery({ queryKey: ["workflow-template", id], queryFn: () => workflowAdmin.template(id!), enabled: Boolean(id) });
+  const agentNode = form?.nodes[selectedNode]?.type === "agent" ? form.nodes[selectedNode] : undefined;
+  const resourceOptions = useQuery({ queryKey: ["workflow-resource-options"], queryFn: () => workflowAdmin.resourceOptions(), enabled: agentNode !== undefined });
   useEffect(() => { setForm(id ? null : emptyTemplate()); }, [id]);
   useEffect(() => { if (detail.data) { setForm(detail.data); setSelectedNode(0); } }, [detail.data]);
 
@@ -274,19 +292,26 @@ export function WorkflowTemplateEditorPage() {
         <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex min-w-0 flex-wrap items-center gap-2"><h2 className="break-all text-base font-semibold">{form.id ? form.name : "新流程模板"}</h2><StatusBadge status={form.status} /></div><div className="flex gap-2"><Button disabled={busy} type="submit"><Save className="size-4" />保存</Button>{form.id && <Button disabled={busy} onClick={toggle} type="button" variant="outline">{form.status === "enabled" ? "停用" : "启用"}</Button>}</div></div>
         {error && <ErrorAlert>{error}</ErrorAlert>}
         <div className="grid gap-3 sm:grid-cols-2"><label className="grid gap-1 text-sm">名称<Input maxLength={128} onChange={(e) => setForm({ ...form, name: e.target.value })} required value={form.name} /></label><label className="grid gap-1 text-sm">描述<Input onChange={(e) => setForm({ ...form, description: e.target.value })} value={form.description} /></label></div>
-        <div className="grid border-y border-border bg-card lg:grid-cols-[minmax(260px,320px)_minmax(0,1fr)]"><section className="min-w-0 border-b border-border bg-muted/30 p-4 lg:border-b-0 lg:border-r"><div className="mb-4 flex items-center justify-between border-b border-border pb-3"><h3 className="text-sm font-semibold">执行顺序</h3><Button aria-label="添加节点" onClick={() => { update([...form.nodes, { node_id: nodeID(), order: form.nodes.length, type: "agent", title: "", assignee_user_id: "", instruction: "" }]); setSelectedNode(form.nodes.length); }} size="icon" title="添加节点" type="button" variant="outline"><Plus className="size-4" /></Button></div>
+        <div className="grid border-y border-border bg-card lg:grid-cols-[minmax(260px,320px)_minmax(0,1fr)]"><section className="min-w-0 border-b border-border bg-muted/30 p-4 lg:border-b-0 lg:border-r"><div className="mb-4 flex items-center justify-between border-b border-border pb-3"><h3 className="text-sm font-semibold">执行顺序</h3><Button aria-label="添加节点" onClick={() => { update([...form.nodes, { node_id: nodeID(), order: form.nodes.length, type: "agent", title: "", assignee_user_id: "", instruction: "", resources: {} }]); setSelectedNode(form.nodes.length); }} size="icon" title="添加节点" type="button" variant="outline"><Plus className="size-4" /></Button></div>
           <ol className="space-y-2">{form.nodes.map((node, index) => <li key={node.node_id}><button aria-current={selectedNode === index ? "step" : undefined} className={`flex w-full items-center gap-3 rounded-md border border-l-[3px] p-2 text-left text-sm hover:bg-accent/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${selectedNode === index ? "border-border border-l-primary bg-accent/60 font-medium" : "border-border bg-card"}`} onClick={() => setSelectedNode(index)} type="button"><span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-xs">{index + 1}</span><span className="min-w-0 truncate">{node.title || "未命名节点"}</span><Badge className="ml-auto shrink-0" variant="outline">{node.type === "agent" ? "Agent" : "审批"}</Badge></button></li>)}</ol>
           {!form.nodes.length && <p className="flex min-h-36 items-center justify-center text-sm text-muted-foreground">暂无执行节点</p>}
         </section>
         <section className="min-w-0 p-4"><div className="mb-4 flex min-h-9 items-center justify-between gap-2 border-b border-border pb-3"><div className="flex min-w-0 items-center gap-2"><h3 className="shrink-0 text-sm font-semibold">节点配置</h3>{form.nodes[selectedNode] && <span className="text-xs text-muted-foreground">第 {selectedNode + 1} 步</span>}</div>{form.nodes[selectedNode] && <div className="flex shrink-0 gap-1"><Button aria-label="上移节点" disabled={selectedNode === 0} onClick={() => move(-1)} size="icon" title="上移节点" type="button" variant="ghost"><ArrowUp className="size-4" /></Button><Button aria-label="下移节点" disabled={selectedNode === form.nodes.length - 1} onClick={() => move(1)} size="icon" title="下移节点" type="button" variant="ghost"><ArrowDown className="size-4" /></Button><Button aria-label="删除节点" onClick={() => { update(form.nodes.filter((_, i) => i !== selectedNode)); setSelectedNode(Math.max(0, selectedNode - 1)); }} size="icon" title="删除节点" type="button" variant="ghost"><Trash2 className="size-4" /></Button></div>}</div>
           {!form.nodes[selectedNode] && <p className="flex min-h-36 items-center justify-center text-sm text-muted-foreground">暂无节点配置</p>}
           {form.nodes[selectedNode] && <div className="space-y-3">
-          <label className="grid gap-1 text-sm">类型<NativeSelect onChange={(e) => editNode({ type: e.target.value as WorkflowNode["type"] })} value={form.nodes[selectedNode].type}><option value="agent">Agent 执行</option><option value="approval">审批</option></NativeSelect></label>
+          <label className="grid gap-1 text-sm">类型<NativeSelect onChange={(e) => editNode(e.target.value === "agent" ? { type: "agent", resources: {} } : { type: "approval", resources: undefined })} value={form.nodes[selectedNode].type}><option value="agent">Agent 执行</option><option value="approval">审批</option></NativeSelect></label>
           <label className="grid gap-1 text-sm">标题<Input onChange={(e) => editNode({ title: e.target.value })} value={form.nodes[selectedNode].title} /></label>
           <div className="grid gap-1 text-sm"><span>负责人账户</span><AssigneePicker allowInitiator={selectedNode > 0 || Boolean(form.nodes[selectedNode].assignee_initiator)} disabled={busy} initiator={Boolean(form.nodes[selectedNode].assignee_initiator)} onChange={(assignee_user_ids) => editNode({ assignee_user_id: "", assignee_user_ids })} onInitiatorChange={(assignee_initiator) => editNode({ assignee_initiator })} values={directUsers(form.nodes[selectedNode])} /></div>
           <div className="grid gap-1 text-sm"><span>负责人角色</span><AssigneePicker disabled={busy} role onChange={(assignee_role_ids) => editNode({ assignee_role_ids })} values={form.nodes[selectedNode].assignee_role_ids ?? []} /></div>
           <p className="text-xs text-muted-foreground">后续节点可选择发起人；账户、发起人与角色成员合并去重，流程任务发起时固定候选名单，任一候选完成即可流转。</p>
           <label className="grid gap-1 text-sm">说明 / 任务指令<Textarea onChange={(e) => editNode({ instruction: e.target.value })} rows={5} value={form.nodes[selectedNode].instruction} /></label>
+          {agentNode && <section className="space-y-3 border-t border-border pt-3" aria-label="可用资源">
+            <div className="flex flex-wrap items-center gap-2"><h4 className="text-sm font-semibold">可用资源</h4>{agentNode.resources === undefined && <><Badge variant="outline">沿用原有配置</Badge><Button disabled={busy} type="button" variant="outline" size="sm" onClick={() => editNode({ resources: {} })}>限制为所选资源</Button></>}</div>
+            {resourceOptions.isPending ? <LoadingState label="正在加载可用资源" /> : resourceOptions.isError ? <ErrorAlert error={resourceOptions.error}>资源目录加载失败</ErrorAlert> : <div className="grid gap-3 sm:grid-cols-2">
+              <WorkflowResourcePicker label="知识库" options={resourceOptions.data.knowledge_bases} selected={agentNode.resources?.knowledge_base_ids ?? []} disabled={busy} onChange={knowledge_base_ids => editNode({ resources: { ...agentNode.resources, knowledge_base_ids } })} />
+              <WorkflowResourcePicker label="MCP 服务" options={resourceOptions.data.mcp_servers} selected={agentNode.resources?.mcp_server_ids ?? []} disabled={busy} onChange={mcp_server_ids => editNode({ resources: { ...agentNode.resources, mcp_server_ids } })} />
+            </div>}
+          </section>}
           </div>}
         </section></div>
       </form>}

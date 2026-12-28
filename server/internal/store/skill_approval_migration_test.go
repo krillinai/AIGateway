@@ -46,6 +46,9 @@ VALUES ('legacy-v2','legacy','2','不可信旧结论','v2.zip',repeat('b',64),no
 	if _, err = provider.UpTo(ctx, 77); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = provider.ApplyVersion(ctx, 106, true); err != nil {
+		t.Fatal(err)
+	}
 	service := skillhub.NewService(skillhub.Config{Store: skillhub.NewPostgresStore(pool), PackageRoot: materializeSkillPackages(t, pool)})
 	for _, id := range []string{"reviewer", "second"} {
 		if _, err = service.SetSpaceMember(ctx, skillhub.DefaultSpaceID, id, []string{skillhub.SpaceActionRead}, "writer", false); err != nil {
@@ -150,6 +153,9 @@ VALUES ('legacy-v2','legacy','2','不可信旧结论','v2.zip',repeat('b',64),no
 		t.Fatalf("关闭审批仍展示本地人员: %#v %v", detail, err)
 	}
 	if _, err = service.SetSpaceApprovers(ctx, target.SpaceID, "local", "", []string{"reviewer"}, true, "writer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = provider.ApplyVersion(ctx, 106, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = provider.DownTo(ctx, 63); err != nil {

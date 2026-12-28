@@ -33,6 +33,28 @@ type workflowListOutput struct {
 	NextCursor string          `json:"next_cursor"`
 }
 
+type workflowResourcesOutput struct {
+	Credential           string   `json:"credential"`
+	UnavailableResources []string `json:"unavailable_resources,omitempty"`
+}
+
+func workflowVisibleTools(ctx context.Context, proxy *mcpgateway.Service, identity mcpgateway.AgentIdentity, resources *workflow.NodeResources) ([]mcpgateway.VisibleTool, []string, error) {
+	knowledgeIDs, err := proxy.WorkflowKnowledgeIDs(ctx, identity.UserID, resources.KnowledgeBaseIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	tools, err := proxy.VisibleTools(ctx, identity)
+	if err != nil {
+		return nil, nil, err
+	}
+	return slices.DeleteFunc(tools, func(tool mcpgateway.VisibleTool) bool {
+		if tool.UpstreamServerID == mcpgateway.KnowledgeAdapterServerID {
+			return tool.ExposedName != mcpgateway.KnowledgeSearchExposedName || len(knowledgeIDs) == 0
+		}
+		return !slices.Contains(resources.MCPServerIDs, tool.UpstreamServerID)
+	}), knowledgeIDs, nil
+}
+
 func workflowObjectSchema[T any](nullable bool) *jsonschema.Schema {
 	rawSchema := &jsonschema.Schema{Type: "object"}
 	if nullable {
@@ -90,6 +112,31 @@ func workflowIdentity(ctx context.Context, req *mcp.CallToolRequest, opts Option
 }
 
 func addWorkflowTools(server *mcp.Server, opts Options) {
+	mcp.AddTool(server, &mcp.Tool{Name: "workflow_prepare_resources", Description: "为当前 Agent 节点建立仅限已关联资源的 MCP 连接"}, func(ctx context.Context, req *mcp.CallToolRequest, input workflowGetInput) (*mcp.CallToolResult, *workflowResourcesOutput, error) {
+		identity, err := workflowIdentity(ctx, req, opts)
+		if err != nil {
+			return workflowToolError(err), nil, nil
+		}
+		item, err := opts.Workflow.Task(ctx, input.TaskID, identity.UserID, "agent")
+		if err != nil || item.Resources == nil {
+			if err == nil {
+				err = workflow.ErrInvalid
+			}
+			return workflowToolError(err), nil, nil
+		}
+		tools, knowledgeIDs, err := workflowVisibleTools(ctx, opts.ProxyGateway, identity, item.Resources)
+		if err != nil {
+			return workflowResourceError("暂时无法检查此节点的可用资源"), nil, nil
+		}
+		result := workflowResourcesOutput{UnavailableResources: unavailableWorkflowResources(item.Resources, tools, knowledgeIDs)}
+		if len(tools) > 0 {
+			result.Credential, err = opts.ProxyGateway.IssueWorkflowCredential(item.ID, identity.AgentID, bearerToken(req.Extra.Header))
+			if err != nil {
+				return workflowResourceError("暂时无法建立此节点的资源连接"), nil, nil
+			}
+		}
+		return nil, &result, nil
+	})
 	mcp.AddTool(server, &mcp.Tool{Name: "workflow_list_tasks", Description: "列出当前账号的 Agent 工作流待办", OutputSchema: workflowObjectSchema[workflowListOutput](true)}, func(ctx context.Context, req *mcp.CallToolRequest, input workflowListInput) (*mcp.CallToolResult, *workflowListOutput, error) {
 		identity, err := workflowIdentity(ctx, req, opts)
 		if err != nil {
@@ -113,6 +160,9 @@ func addWorkflowTools(server *mcp.Server, opts Options) {
 		if err != nil {
 			return workflowToolError(err), nil, nil
 		}
+		if item.Resources != nil && req.Extra.Header.Get("X-Claw-Workflow-Resources") != "1" {
+			return workflowResourceError("此节点限制了资源范围，请升级 Clawee 客户端后执行"), nil, nil
+		}
 		return nil, &item, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{Name: "workflow_complete_task", Description: "提交本人 Agent 节点的 JSON 对象输出", InputSchema: workflowObjectSchema[workflowCompleteInput](false), OutputSchema: workflowObjectSchema[workflow.Result](true)}, func(ctx context.Context, req *mcp.CallToolRequest, input workflowCompleteInput) (*mcp.CallToolResult, *workflow.Result, error) {
@@ -129,4 +179,26 @@ func addWorkflowTools(server *mcp.Server, opts Options) {
 		}
 		return nil, &result, nil
 	})
+}
+
+func unavailableWorkflowResources(resources *workflow.NodeResources, tools []mcpgateway.VisibleTool, knowledgeIDs []string) []string {
+	var unavailable []string
+	searchVisible := slices.ContainsFunc(tools, func(tool mcpgateway.VisibleTool) bool {
+		return tool.UpstreamServerID == mcpgateway.KnowledgeAdapterServerID && tool.ExposedName == mcpgateway.KnowledgeSearchExposedName
+	})
+	for _, id := range resources.KnowledgeBaseIDs {
+		if !searchVisible || !slices.Contains(knowledgeIDs, id) {
+			unavailable = append(unavailable, "知识库 "+id)
+		}
+	}
+	for _, id := range resources.MCPServerIDs {
+		if id == mcpgateway.KnowledgeAdapterServerID || !slices.ContainsFunc(tools, func(tool mcpgateway.VisibleTool) bool { return tool.UpstreamServerID == id }) {
+			unavailable = append(unavailable, "MCP 服务 "+id)
+		}
+	}
+	return unavailable
+}
+
+func workflowResourceError(message string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: message}}}
 }

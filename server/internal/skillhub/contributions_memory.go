@@ -10,6 +10,8 @@ func (s *MemoryStore) recordFirstApprovalLocked(skill Skill, version Version, so
 	if _, exists := s.firstApprovals[skill.SkillID]; exists || skill.CreatedAt.Before(s.contributionStartedAt) || version.UploadedByUserID == "" {
 		return
 	}
+	skill.SpaceName = s.spaces[skill.SpaceID].Name
+	skill.SpaceType = s.spaces[skill.SpaceID].Type
 	s.firstApprovals[skill.SkillID] = firstApprovalRecord(skill, version, source, approvalID, progress, now)
 }
 
@@ -24,6 +26,8 @@ func (s *MemoryStore) contributionRowsLocked() ([]ContributionRecord, []Contribu
 		row.HistoryStatus = "unknown"
 		if skill, ok := s.skills[row.SkillID]; ok {
 			row.SpaceID = skill.SpaceID
+			row.SpaceName = s.spaces[skill.SpaceID].Name
+			row.SpaceType = s.spaces[skill.SpaceID].Type
 			if !skill.CreatedAt.Before(s.contributionStartedAt) {
 				row.HistoryStatus = "covered"
 			}

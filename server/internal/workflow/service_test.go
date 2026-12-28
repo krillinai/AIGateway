@@ -96,6 +96,40 @@ func TestWorkflowStartConcurrentReplay(t *testing.T) {
 	}
 }
 
+func TestWorkflowResourcesStayWithInstanceSnapshot(t *testing.T) {
+	service := workflowTestService(t)
+	ctx := context.Background()
+	nodes := []Node{{ID: "first", Type: "agent", Title: "核验", Instruction: "执行", Assignee: "a", Resources: &NodeResources{KnowledgeBaseIDs: []string{"policy"}, MCPServerIDs: []string{"erp"}}}}
+	template, err := service.Save(ctx, "a", "", "采购流程", "", 0, nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template, err = service.SetStatus(ctx, template.ID, "a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := service.Start(ctx, template.ID, "a", "start", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes[0].Resources = &NodeResources{}
+	if _, err := service.Save(ctx, "a", template.ID, template.Name, "", template.Revision, nodes); err != nil {
+		t.Fatal(err)
+	}
+	first, err := service.Task(ctx, started.TaskID, "a", "agent")
+	if err != nil || first.Resources == nil || strings.Join(first.Resources.KnowledgeBaseIDs, ",") != "policy" || strings.Join(first.Resources.MCPServerIDs, ",") != "erp" {
+		t.Fatalf("既有实例的资源配置应不变: %+v %v", first.Resources, err)
+	}
+	started, err = service.Start(ctx, template.ID, "a", "start-new", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.Task(ctx, started.TaskID, "a", "agent")
+	if err != nil || second.Resources == nil || len(second.Resources.KnowledgeBaseIDs)+len(second.Resources.MCPServerIDs) != 0 {
+		t.Fatalf("新的实例应保留显式空范围: %+v %v", second.Resources, err)
+	}
+}
+
 func workflowTestDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dsn := testpostgres.New(t)

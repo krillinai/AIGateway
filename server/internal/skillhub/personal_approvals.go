@@ -49,7 +49,15 @@ func (s *Service) GetPersonalApproval(ctx context.Context, user, id string) (Per
 	if err != nil {
 		return item, detail, err
 	}
-	if s.spaces == nil || s.spaces.CheckSpaceAccess(ctx, user, item.SpaceID, SpaceActionRead) != nil || s.spaces.CheckSpaceAccess(ctx, user, detail.Skill.SpaceID, SpaceActionRead) != nil {
+	companyReviewer := false
+	if len(detail.Versions) == 1 && detail.Versions[0].LocalApproval != nil && len(detail.Versions[0].LocalApproval.ReviewDepartments) > 0 {
+		for _, person := range detail.Versions[0].LocalApproval.Approvers {
+			if person.UserID == user && item.SpaceID == detail.Skill.SpaceID && item.ContentDigest == detail.Versions[0].PackageSHA256 {
+				companyReviewer = true
+			}
+		}
+	}
+	if !companyReviewer && (s.spaces == nil || s.spaces.CheckSpaceAccess(ctx, user, item.SpaceID, SpaceActionRead) != nil || s.spaces.CheckSpaceAccess(ctx, user, detail.Skill.SpaceID, SpaceActionRead) != nil) {
 		return PersonalApproval{}, AdminDetail{}, ErrNotFound
 	}
 	for _, version := range detail.Versions {
@@ -84,7 +92,8 @@ func (s *Service) GetPersonalApproval(ctx context.Context, user, id string) (Per
 
 func (s *MemoryStore) personalApprovalLocked(user string, skill Skill, version Version, request *localRequest) (PersonalApproval, bool) {
 	decision, reviewer := request.Decisions[user]
-	if (!reviewer && version.UploadedByUserID != user) || !s.hasAccessLocked(user, request.SpaceID, SpaceActionRead) || !s.hasAccessLocked(user, skill.SpaceID, SpaceActionRead) {
+	companyReviewer := reviewer && len(request.ReviewDepartments) > 0 && request.SpaceID == skill.SpaceID && request.Digest == version.PackageSHA256
+	if (!reviewer && version.UploadedByUserID != user) || !companyReviewer && (!s.hasAccessLocked(user, request.SpaceID, SpaceActionRead) || !s.hasAccessLocked(user, skill.SpaceID, SpaceActionRead)) {
 		return PersonalApproval{}, false
 	}
 	current := s.currentLocalLocked(version, skill.SpaceID)
